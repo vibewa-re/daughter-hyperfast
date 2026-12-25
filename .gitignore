@@ -1,0 +1,12 @@
+.venv/
+build/
+__pycache__/
+*.pyc
+*.pyo
+*.obj
+*.exp
+*.lib
+*.dll
+*.exe
+*.so
+daughter-eim1/
