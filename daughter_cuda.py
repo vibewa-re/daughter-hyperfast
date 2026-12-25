@@ -14,14 +14,26 @@ PRECISION_AUTO = 4
 
 
 def _load_lib():
-    if hasattr(os, "add_dll_directory") and os.path.isdir(_BUILD_DIR):
-        os.add_dll_directory(_BUILD_DIR)
-    dll_path = os.path.join(_BUILD_DIR, "daughter_engine.dll")
-    if not os.path.exists(dll_path):
+    is_win = os.name == "nt"
+    lib_name = "daughter_engine.dll" if is_win else "libdaughter_engine.so"
+
+    candidates = []
+    env_path = os.environ.get("DAUGHTER_LIB_PATH")
+    if env_path:
+        candidates.append(env_path)
+    candidates.append(os.path.join(_BUILD_DIR, lib_name))
+    candidates.append(os.path.join(_ROOT, lib_name))
+
+    lib_path = next((p for p in candidates if os.path.exists(p)), None)
+    if lib_path is None:
         raise FileNotFoundError(
-            f"Compiled engine DLL not found at {dll_path}. Run build.ps1 first."
+            f"Compiled engine library ({lib_name}) not found in {candidates}. "
+            f"Run build.ps1 (Windows) or build.sh (Linux), or set DAUGHTER_LIB_PATH."
         )
-    lib = ctypes.CDLL(dll_path)
+
+    if is_win and hasattr(os, "add_dll_directory"):
+        os.add_dll_directory(os.path.dirname(os.path.abspath(lib_path)))
+    lib = ctypes.CDLL(lib_path)
 
     lib.daughter_create.argtypes = [ctypes.c_char_p]
     lib.daughter_create.restype = ctypes.c_void_p
