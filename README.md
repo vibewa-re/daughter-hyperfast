@@ -6,7 +6,21 @@ The entire autoregressive decode loop (embedding lookup, both transformer layers
 
 *(For the CUDA C++ runtime engine, see the `cuda` branch; for the pure-CPU AVX2+ASM engine, see the `avx2-engine` branch.)*
 
-## Benchmarks (NVIDIA GeForce RTX 3080 Ti)
+## Benchmarks
+
+### NVIDIA B300 SXM6 AC (`sm_103`, 148 SMs, 227 KB smem/SM — 5-Kernel Pure-PTX CUDA-Graph Pipeline)
+
+| Workload | Shipped `daughter.py` (CPU `fp64`) | **Raw PTX (`ptx_tc` on B300)** | Speedup vs Shipped |
+|---|---:|---:|---:|
+| Massive batch `B=65,536, n=80` *(5.24M tok)* | `416 tok/s` | **`107.55M tok/s`** (`48.75 ms` kernel; `100.05M` wall) | **~258,000×** |
+| Massive batch `B=131,072, n=80` *(10.49M tok)* | `416 tok/s` | **`110.91M tok/s`** (`94.54 ms` kernel) | **~266,000×** |
+| Massive batch `B=196,608, n=80` *(15.73M tok)* | `416 tok/s` | **`113.02M tok/s`** (`139.17 ms` kernel; `101.42M` wall) | **~271,000×** |
+| **Peak batch `B=262,144, n=80`** *(20.97M tok)* | `416 tok/s` | **`114.16M tok/s`** (`183.70 ms` kernel; **`101.53M` wall**) | **~274,000×** |
+| Steady-state `B=65,536, n=500` *(6 resets)* | `296 tok/s` | **`57.46M tok/s`** (`570.27 ms` kernel; `53.62M` wall) | **~194,000×** |
+| **Steady-state `B=131,072, n=500`** *(65.5M tok)* | `296 tok/s` | **`59.10M tok/s`** (`1,108.9 ms` kernel; `55.66M` wall) | **~200,000×** |
+| **`forward(B=16,384, T=128)`** | `~336 seq/s` (`B=64`) | **`594,330 seq/s`** (`27.57 ms`, **`76.07M pos/s`**) | **~1,769×** |
+
+### NVIDIA GeForce RTX 3080 Ti (`sm_86`, 80 SMs)
 
 | Workload | Shipped `daughter.py` (CPU `fp64`) | **Raw PTX (`PTX1`/`PTXT`)** | Speedup vs Shipped |
 |---|---:|---:|---:|
@@ -27,7 +41,7 @@ The entire autoregressive decode loop (embedding lookup, both transformer layers
 ## Hardware & Software Requirements
 
 - **GPU:** NVIDIA **Ampere (`sm_80` / `sm_86`) or newer** GPU (`mma.sync.aligned.m16n8k16` + `ldmatrix.x4` + ≥ 96 KB opt-in shared memory):
-  - **Fully supported:** Ampere (**RTX 30-series**, A100, A10/A40, Orin), Ada Lovelace (**RTX 40-series**, L4/L40), Hopper (**H100/H200**), Blackwell (**RTX 50-series**, B100/B200).
+  - **Fully supported:** Ampere (**RTX 30-series**, A100, A10/A40, Orin), Ada Lovelace (**RTX 40-series**, L4/L40), Hopper (**H100/H200**), Blackwell (**RTX 50-series**, B100/B200/B300). On large-shared-memory datacenter GPUs (≥ 200 KB opt-in smem: H100/H200/B200/B300), `ptx_tc` automatically dispatches batches `B ≥ 4096` (and `forward()` `B ≥ 1024`) to the 5-kernel zero-spill pure-PTX CUDA-Graph pipeline (`src/ptx_b300_megakernel.cuh`).
   - **Not supported:** Turing (`sm_75`), Volta (`sm_70`), Pascal (`sm_61`), and non-NVIDIA GPUs (use the `cuda` branch for WMMA / CUDA C++ or `avx2-engine` for CPU).
 - **VRAM:** `2.53 MB` for weights (`2.06 MB` FP16 + `0.48 MB` pre-packed MMA weights L2-pinned together in one contiguous window); `0 B` KV VRAM in `ptx_b1` mode (shared memory); `64 KB × batch_size` in `ptx_tc` mode (~240 MB at `B=3840`).
 - **Driver:** An NVIDIA GPU driver supporting the CUDA toolkit version used to build the binary (e.g., CUDA 13.x driver for CUDA 13 builds, CUDA 12.x driver for CUDA 12 builds). No PyTorch or Python runtime is needed to run the compiled binary.
@@ -263,3 +277,9 @@ Expected results:
   - `src/ptx_primitives.cuh`: Raw PTX wrappers for `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`, `ldmatrix.sync.aligned.m8n8.x4.shared.b16`, non-volatile `ld.global.nc.v4.u32`, `__ldcs` streaming loads (`ld.global.cs.v4.u32`), `mul.rn.f16x2` / `fma.rn.f16x2`, `cvt.rn.f16x2.f32`, 1-cycle SFU `ex2.approx.ftz.f32` / `lg2.approx.ftz.f32` / `rcp.approx.ftz.f32` / `rsqrt.approx.ftz.f32`, `shfl.sync.bfly.b32`, and host-side `pack_weight_mma_16x16`.
   - `src/ptx_tc_megakernel.cuh` (`ptx_tc`): Direct `mma.sync.m16n8k16` + `ldmatrix.x4` GEMMs with zero `wmma_out` staging buffer, compact `32,960 B` shared memory enabling **3 resident blocks/SM** (240 concurrent blocks across 80 SMs), register-cached pointer queries/scores (zero stack frame in `forward()`), and 4-way pipelined streaming-load Online Flash-Attention.
   - `src/ptx_b1_megakernel.cuh` (`ptx_b1`): 1024-thread bank-conflict-free padded smem (`H1[128][136]`, `H2[128][136]`, `partial[2][16][132]`), all-1024-thread warp-pair `shfl_xor(16)` reductions, compile-time `WITH_TC_RESET` specialization (`0 B` stack/spills on short sequences), and a single-pass 32-warp Tensor-Core `mma.sync.m16n8k16` `128 → 64` window reset (~5× faster reset: `230k` vs `1.12M` cycles).
+  - `src/ptx_b300_megakernel.cuh` (`ptx_tc` on ≥ 200 KB smem GPUs such as H100/B200/B300, `B ≥ 4096`): 5-kernel zero-spill pure-PTX CUDA-Graph pipeline (seed- & prompt-agnostic cached `cudaGraphExec_t`, zero `cuBLAS` dependency):
+    1. `b5_k1_l0_attn`: 32 regs, 0 barriers, `10 KB` smem (64 warps/SM = 100% occupancy), `fma.rn.f16x2` L0 attention + fused RMSNorm.
+    2. `b5_k2_l0_mlp_l1q`: 80 regs, `M=64` (4× weight reuse), padded smem (`H_LD=136`, `X_LD=132`) eliminating 8-way `ldmatrix.x4` bank conflicts, 4-deep L2 weight prefetch, coalesced `uint4` query output.
+    3. `b5_k3_l1_flash_tc`: 80 regs, 0 barriers, `34.8 KB` smem (~150 KB/SM L1 headroom), `cp.async.ca` + Tensor-Core `mma.sync.m16n8k16` $Q K^T$ and `ldmatrix.x4.trans` + `mma.sync.m16n8k16` $P V$ online Flash-Attention.
+    4. `b5_k4_l1_wvo_mlp_out`: 80 regs, `M=64`, padded `B_LD=264`, fused `L1_Wvo` + `L1_MLP` + final RMSNorm + `ptr_q` + FP16 unembed logits (halving logits HBM bandwidth).
+    5. `b5_k5_ptr_sample_tc<MODE>`: 58 regs, 0 barriers, `34.8 KB` smem (4 blocks/SM = 32 warps/SM), templated sampling / greedy / `forward()` modes with Tensor-Core pointer attention and direct log-merged softmax.

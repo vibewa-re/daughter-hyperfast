@@ -49,10 +49,25 @@ __device__ __forceinline__ void ptx_sts_v4(void* ptr, const uint4& v) {
                  :: "r"(addr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
 }
 
-// Ampere hardware async global -> shared 16-byte copy
+// Ampere+ hardware async global -> shared 16-byte copy
 __device__ __forceinline__ void ptx_cp_async_cg_16(void* smem_ptr, const void* gmem_ptr) {
     uint32_t saddr = ptx_smem_addr(smem_ptr);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(saddr), "l"(gmem_ptr));
+}
+
+// L1+L2 cached async copy (ideal on B300 with 126.5 MB L2!)
+__device__ __forceinline__ void ptx_cp_async_ca_16(void* smem_ptr, const void* gmem_ptr) {
+    uint32_t saddr = ptx_smem_addr(smem_ptr);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" :: "r"(saddr), "l"(gmem_ptr));
+}
+
+// 64-bit read-only cached global load (4 halfs)
+__device__ __forceinline__ uint2 ptx_ldg_nc_v2(const void* ptr) {
+    uint2 v;
+    asm("ld.global.nc.v2.u32 {%0, %1}, [%2];"
+        : "=r"(v.x), "=r"(v.y)
+        : "l"(ptr));
+    return v;
 }
 
 __device__ __forceinline__ void ptx_cp_async_commit() {
@@ -176,6 +191,23 @@ __device__ __forceinline__ void ptx_ldmatrix_a_16x16(
     uint32_t addr = ptx_smem_addr(smem_a_base + row * ldA + col);
     asm volatile(
         "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+        : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
+        : "r"(addr)
+    );
+}
+
+// Load a TRANSPOSED 16x16 FP16 tile A^T (from row-major smem[16, 16]) into {a0, a1, a2, a3}
+// matching mma.sync.aligned.m16n8k16 operand A layout for P*V = H^T @ attn_weights.
+__device__ __forceinline__ void ptx_ldmatrix_a_16x16_trans(
+    uint32_t& a0, uint32_t& a1, uint32_t& a2, uint32_t& a3,
+    const __half* smem_base, int ld
+) {
+    int lane = threadIdx.x & 31;
+    int row  = (lane & 7) + ((lane >> 4) * 8); // 0..7 for M0,M1; 8..15 for M2,M3
+    int col  = ((lane >> 3) & 1) * 8;          // 0 for M0,M2; 8 for M1,M3
+    uint32_t addr = ptx_smem_addr(smem_base + row * ld + col);
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
         : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
         : "r"(addr)
     );

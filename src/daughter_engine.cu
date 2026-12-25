@@ -4,6 +4,7 @@
 #include "ptx_primitives.cuh"
 #include "ptx_tc_megakernel.cuh"
 #include "ptx_b1_megakernel.cuh"
+#include "ptx_b300_megakernel.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -233,17 +234,39 @@ struct DaughterEngine {
     int*    d_prompt_offsets = nullptr; size_t cap_prompt_meta = 0;
     int*    d_prompt_lens    = nullptr;
     int*    d_out_tokens     = nullptr; size_t cap_out_tokens = 0;
+    int*    h_out_pinned     = nullptr; size_t cap_out_pinned = 0;
     __half* d_tc_H1          = nullptr; size_t cap_tc_kv = 0;
     __half* d_tc_H2          = nullptr;
     float*  d_out_logprobs   = nullptr; size_t cap_out_logprobs = 0;
+
+    // 5-kernel specialized high-occupancy Blackwell/large-smem PTX workspace (lazily allocated)
+    float*    d_b5_X         = nullptr; size_t cap_b5_B = 0;
+    __half*   d_b5_H0        = nullptr;
+    __half*   d_b5_Q         = nullptr;
+    __half*   d_b5_ctx       = nullptr;
+    __half*   d_b5_pq        = nullptr;
+    __half*   d_b5_log       = nullptr;
+    uint16_t* d_b5_win       = nullptr;
+    uint64_t* d_b5_rng       = nullptr;
+    uint64_t* d_b5_seed      = nullptr;
+
+    // Cached CUDA Graph for repeated 5-kernel generation shapes (seed- & prompt-agnostic!)
+    cudaGraph_t     b5_graph      = nullptr;
+    cudaGraphExec_t b5_graph_exec = nullptr;
+    int             b5_g_plen     = 0;
+    int             b5_g_B        = 0;
+    int             b5_g_ngen     = 0;
+    float           b5_g_temp     = -999.0f;
 
     cudaStream_t stream = nullptr;
     cudaEvent_t ev_start = nullptr;
     cudaEvent_t ev_stop  = nullptr;
 
     int l2_persist_max = 0;
+    int optin_smem_max = 0;
     int smem_ptx_b1 = 0;
     int smem_ptx_tc = 0;
+    bool use_b5_pipeline = false;
 };
 
 template <typename T>
@@ -253,6 +276,113 @@ static bool ensure_buf(T** ptr, size_t& cap, size_t need) {
     if (cudaMalloc(ptr, need * sizeof(T)) != cudaSuccess) { *ptr = nullptr; cap = 0; return false; }
     cap = need;
     return true;
+}
+
+static void invalidate_b5_graph(DaughterEngine* eng) {
+    if (eng->b5_graph_exec) { cudaGraphExecDestroy(eng->b5_graph_exec); eng->b5_graph_exec = nullptr; }
+    if (eng->b5_graph)      { cudaGraphDestroy(eng->b5_graph);          eng->b5_graph      = nullptr; }
+    eng->b5_g_B = 0;
+}
+
+static bool ensure_b5_scratch(DaughterEngine* eng, int batch_size) {
+    if (static_cast<size_t>(batch_size) <= eng->cap_b5_B) return true;
+    invalidate_b5_graph(eng);
+    if (eng->d_b5_X)   cudaFree(eng->d_b5_X);
+    if (eng->d_b5_H0)  cudaFree(eng->d_b5_H0);
+    if (eng->d_b5_Q)   cudaFree(eng->d_b5_Q);
+    if (eng->d_b5_ctx) cudaFree(eng->d_b5_ctx);
+    if (eng->d_b5_pq)  cudaFree(eng->d_b5_pq);
+    if (eng->d_b5_log) cudaFree(eng->d_b5_log);
+    if (eng->d_b5_win) cudaFree(eng->d_b5_win);
+    if (eng->d_b5_rng) cudaFree(eng->d_b5_rng);
+    size_t B = static_cast<size_t>(batch_size);
+    if (cudaMalloc(&eng->d_b5_X,   B * D      * sizeof(float))    != cudaSuccess ||
+        cudaMalloc(&eng->d_b5_H0,  B * D      * sizeof(__half))   != cudaSuccess ||
+        cudaMalloc(&eng->d_b5_Q,   B * 512    * sizeof(__half))   != cudaSuccess ||
+        cudaMalloc(&eng->d_b5_ctx, B * 256    * sizeof(__half))   != cudaSuccess ||
+        cudaMalloc(&eng->d_b5_pq,  B * 256    * sizeof(__half))   != cudaSuccess ||
+        cudaMalloc(&eng->d_b5_log, B * VOCAB  * sizeof(__half))   != cudaSuccess ||
+        cudaMalloc(&eng->d_b5_win, B * PERIOD * sizeof(uint16_t)) != cudaSuccess ||
+        cudaMalloc(&eng->d_b5_rng, B          * sizeof(uint64_t)) != cudaSuccess) {
+        eng->d_b5_X = nullptr; eng->d_b5_H0 = eng->d_b5_Q = eng->d_b5_ctx = eng->d_b5_pq = eng->d_b5_log = nullptr;
+        eng->d_b5_win = nullptr; eng->d_b5_rng = nullptr;
+        eng->cap_b5_B = 0;
+        return false;
+    }
+    if (!eng->d_b5_seed && cudaMalloc(&eng->d_b5_seed, sizeof(uint64_t)) != cudaSuccess) return false;
+    eng->cap_b5_B = B;
+    return true;
+}
+
+static void launch_b5_generate_steps(
+    DaughterEngine* eng,
+    int prompt_len,
+    int batch_size,
+    int n_gen,
+    float temperature
+) {
+    ModelWeights<__half> W{eng->d_weights_fp16};
+    MMAWeights WM{eng->d_weights_mma};
+
+    int init_start = 0;
+    if (prompt_len > PERIOD) {
+        init_start = ((prompt_len - 1 - HALF_PERIOD) / HALF_PERIOD) * HALF_PERIOD;
+    }
+    int L = prompt_len - init_start;
+
+    int g8  = (batch_size + 7) / 8;
+    int g64 = (batch_size + 63) / 64;
+    cudaStream_t st = eng->stream;
+
+    b5_init_state<<<(batch_size + 255) / 256, 256, 0, st>>>(
+        eng->d_prompt_ids, init_start, L, eng->d_b5_seed, eng->d_b5_win, eng->d_b5_rng, batch_size
+    );
+
+    // Prefill positions 0 .. L - 2
+    for (int t = 0; t < L - 1; ++t) {
+        b5_k1_l0_attn<<<g8, 256, 0, st>>>(W, eng->d_b5_win, batch_size, t, eng->d_b5_X, eng->d_b5_H0);
+        b5_k2_l0_mlp_l1q<<<g64, 256, B5_K2_SMEM, st>>>(WM, eng->d_b5_H0, eng->d_b5_X, eng->d_tc_H1, eng->d_b5_Q, batch_size, t);
+        b5_k3_l1_flash_tc<<<g8, 256, 0, st>>>(W, eng->d_b5_Q, eng->d_tc_H1, eng->d_b5_ctx, batch_size, t);
+        b5_k4_l1_wvo_mlp_out<<<g64, 256, B5_K4_SMEM, st>>>(W, WM, eng->d_b5_ctx, eng->d_b5_X, eng->d_tc_H2, eng->d_b5_pq, eng->d_b5_log, batch_size, t, false);
+    }
+
+    // Autoregressive generation loop with exact 128 -> 64 sliding-window resets
+    for (int step = 0; step < n_gen; ++step) {
+        int t = L - 1;
+        bool will_reset = (step + 1 < n_gen) && (L == PERIOD);
+        bool write_next = (step + 1 < n_gen) && !will_reset;
+
+        b5_k1_l0_attn<<<g8, 256, 0, st>>>(W, eng->d_b5_win, batch_size, t, eng->d_b5_X, eng->d_b5_H0);
+        b5_k2_l0_mlp_l1q<<<g64, 256, B5_K2_SMEM, st>>>(WM, eng->d_b5_H0, eng->d_b5_X, eng->d_tc_H1, eng->d_b5_Q, batch_size, t);
+        b5_k3_l1_flash_tc<<<g8, 256, 0, st>>>(W, eng->d_b5_Q, eng->d_tc_H1, eng->d_b5_ctx, batch_size, t);
+        b5_k4_l1_wvo_mlp_out<<<g64, 256, B5_K4_SMEM, st>>>(W, WM, eng->d_b5_ctx, eng->d_b5_X, eng->d_tc_H2, eng->d_b5_pq, eng->d_b5_log, batch_size, t, true);
+        if (temperature <= 0.0f) {
+            b5_k5_ptr_sample_tc<1><<<g8, 256, 0, st>>>(
+                W, eng->d_b5_pq, eng->d_tc_H2, eng->d_b5_log, eng->d_b5_win, eng->d_b5_rng,
+                eng->d_out_tokens, nullptr, batch_size, n_gen, step, t, 0, temperature, write_next
+            );
+        } else {
+            b5_k5_ptr_sample_tc<0><<<g8, 256, 0, st>>>(
+                W, eng->d_b5_pq, eng->d_tc_H2, eng->d_b5_log, eng->d_b5_win, eng->d_b5_rng,
+                eng->d_out_tokens, nullptr, batch_size, n_gen, step, t, 0, temperature, write_next
+            );
+        }
+
+        if (step + 1 < n_gen) {
+            if (will_reset) {
+                b5_shift_and_append_64<<<g8, 256, 0, st>>>(eng->d_b5_win, eng->d_out_tokens, batch_size, n_gen, step);
+                for (int rt = 0; rt < HALF_PERIOD; ++rt) {
+                    b5_k1_l0_attn<<<g8, 256, 0, st>>>(W, eng->d_b5_win, batch_size, rt, eng->d_b5_X, eng->d_b5_H0);
+                    b5_k2_l0_mlp_l1q<<<g64, 256, B5_K2_SMEM, st>>>(WM, eng->d_b5_H0, eng->d_b5_X, eng->d_tc_H1, eng->d_b5_Q, batch_size, rt);
+                    b5_k3_l1_flash_tc<<<g8, 256, 0, st>>>(W, eng->d_b5_Q, eng->d_tc_H1, eng->d_b5_ctx, batch_size, rt);
+                    b5_k4_l1_wvo_mlp_out<<<g64, 256, B5_K4_SMEM, st>>>(W, WM, eng->d_b5_ctx, eng->d_b5_X, eng->d_tc_H2, eng->d_b5_pq, eng->d_b5_log, batch_size, rt, false);
+                }
+                L = HALF_PERIOD + 1;
+            } else {
+                L += 1;
+            }
+        }
+    }
 }
 
 static bool ensure_tc_kv(DaughterEngine* eng, int batch_size) {
@@ -435,10 +565,19 @@ DAUGHTER_API DaughterEngine* daughter_create(const char* model_dir) {
     eng->smem_ptx_b1 = static_cast<int>(p_off_h2 + PERIOD * PTX_H_STRIDE * sizeof(__half));
     eng->smem_ptx_tc = static_cast<int>((sizeof(PTXTCWorkspaceCompact) + 15) & ~size_t(15));
 
+    cudaDeviceGetAttribute(&eng->optin_smem_max, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0);
+    // Use the 5-kernel high-occupancy pure-PTX pipeline on large-smem GPUs (>= 200 KB: H100/B200/B300)
+    const char* force_b5 = std::getenv("DAUGHTER_FORCE_B5");
+    eng->use_b5_pipeline = (eng->optin_smem_max >= 200 * 1024) || (force_b5 && force_b5[0] == '1');
+
     cudaFuncSetAttribute(ptx_b1_megakernel_generate<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, eng->smem_ptx_b1);
     cudaFuncSetAttribute(ptx_b1_megakernel_generate<true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, eng->smem_ptx_b1);
     cudaFuncSetAttribute(ptx_tc_megakernel_generate,        cudaFuncAttributeMaxDynamicSharedMemorySize, eng->smem_ptx_tc);
     cudaFuncSetAttribute(ptx_tc_megakernel_forward,         cudaFuncAttributeMaxDynamicSharedMemorySize, eng->smem_ptx_tc);
+    if (eng->use_b5_pipeline) {
+        cudaFuncSetAttribute(b5_k2_l0_mlp_l1q,     cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(B5_K2_SMEM));
+        cudaFuncSetAttribute(b5_k4_l1_wvo_mlp_out, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(B5_K4_SMEM));
+    }
 
     cudaDeviceGetAttribute(&eng->l2_persist_max, cudaDevAttrMaxPersistingL2CacheSize, 0);
     if (eng->l2_persist_max > 0) {
@@ -453,14 +592,25 @@ DAUGHTER_API DaughterEngine* daughter_create(const char* model_dir) {
 DAUGHTER_API void daughter_destroy(DaughterEngine* eng) {
     if (!eng) return;
     if (eng->stream) cudaStreamSynchronize(eng->stream);
+    invalidate_b5_graph(eng);
     if (eng->d_weights_fp16)   cudaFree(eng->d_weights_fp16);
     if (eng->d_prompt_ids)     cudaFree(eng->d_prompt_ids);
     if (eng->d_prompt_offsets) cudaFree(eng->d_prompt_offsets);
     if (eng->d_prompt_lens)    cudaFree(eng->d_prompt_lens);
     if (eng->d_out_tokens)     cudaFree(eng->d_out_tokens);
+    if (eng->h_out_pinned)     cudaFreeHost(eng->h_out_pinned);
     if (eng->d_tc_H1)          cudaFree(eng->d_tc_H1);
     if (eng->d_tc_H2)          cudaFree(eng->d_tc_H2);
     if (eng->d_out_logprobs)   cudaFree(eng->d_out_logprobs);
+    if (eng->d_b5_X)           cudaFree(eng->d_b5_X);
+    if (eng->d_b5_H0)          cudaFree(eng->d_b5_H0);
+    if (eng->d_b5_Q)           cudaFree(eng->d_b5_Q);
+    if (eng->d_b5_ctx)         cudaFree(eng->d_b5_ctx);
+    if (eng->d_b5_pq)          cudaFree(eng->d_b5_pq);
+    if (eng->d_b5_log)         cudaFree(eng->d_b5_log);
+    if (eng->d_b5_win)         cudaFree(eng->d_b5_win);
+    if (eng->d_b5_rng)         cudaFree(eng->d_b5_rng);
+    if (eng->d_b5_seed)        cudaFree(eng->d_b5_seed);
     if (eng->ev_start)         cudaEventDestroy(eng->ev_start);
     if (eng->ev_stop)          cudaEventDestroy(eng->ev_stop);
     if (eng->stream)           cudaStreamDestroy(eng->stream);
@@ -533,14 +683,52 @@ DAUGHTER_API int daughter_generate_batch(
     MMAWeights WM{eng->d_weights_mma};
 
     if (eff == DAUGHTER_PTX_TC) {
+        size_t prev_p = eng->cap_prompt_ids, prev_o = eng->cap_out_tokens, prev_kv = eng->cap_tc_kv;
         if (!ensure_tc_kv(eng, batch_size)) return -4;
-        int grid = (batch_size + PTX_TC_M - 1) / PTX_TC_M;
-        if (out_kernel_ms) cudaEventRecord(eng->ev_start, eng->stream);
-        ptx_tc_megakernel_generate<<<grid, PTX_TC_THREADS, eng->smem_ptx_tc, eng->stream>>>(
-            W, WM, eng->d_prompt_ids, prompt_len, batch_size, n_gen, temperature, seed,
-            eng->d_tc_H1, eng->d_tc_H2, eng->d_out_tokens
-        );
-        if (out_kernel_ms) cudaEventRecord(eng->ev_stop, eng->stream);
+        if (eng->use_b5_pipeline && batch_size >= 4096) {
+            if (!ensure_b5_scratch(eng, batch_size)) return -4;
+            if (prev_p != eng->cap_prompt_ids || prev_o != eng->cap_out_tokens || prev_kv != eng->cap_tc_kv) {
+                invalidate_b5_graph(eng);
+            }
+            cudaMemcpyAsync(eng->d_b5_seed, &seed, sizeof(uint64_t), cudaMemcpyHostToDevice, eng->stream);
+            bool graph_hit = (eng->b5_graph_exec != nullptr &&
+                              eng->b5_g_plen == prompt_len &&
+                              eng->b5_g_B == batch_size &&
+                              eng->b5_g_ngen == n_gen &&
+                              eng->b5_g_temp == temperature);
+            if (!graph_hit) {
+                invalidate_b5_graph(eng);
+                cudaStreamBeginCapture(eng->stream, cudaStreamCaptureModeThreadLocal);
+                launch_b5_generate_steps(eng, prompt_len, batch_size, n_gen, temperature);
+                cudaError_t cerr = cudaStreamEndCapture(eng->stream, &eng->b5_graph);
+                if (cerr == cudaSuccess && eng->b5_graph != nullptr) {
+                    if (cudaGraphInstantiate(&eng->b5_graph_exec, eng->b5_graph, nullptr, nullptr, 0) == cudaSuccess) {
+                        eng->b5_g_plen = prompt_len;
+                        eng->b5_g_B    = batch_size;
+                        eng->b5_g_ngen = n_gen;
+                        eng->b5_g_temp = temperature;
+                        graph_hit = true;
+                    } else {
+                        invalidate_b5_graph(eng);
+                    }
+                }
+            }
+            if (out_kernel_ms) cudaEventRecord(eng->ev_start, eng->stream);
+            if (graph_hit) {
+                cudaGraphLaunch(eng->b5_graph_exec, eng->stream);
+            } else {
+                launch_b5_generate_steps(eng, prompt_len, batch_size, n_gen, temperature);
+            }
+            if (out_kernel_ms) cudaEventRecord(eng->ev_stop, eng->stream);
+        } else {
+            int grid = (batch_size + PTX_TC_M - 1) / PTX_TC_M;
+            if (out_kernel_ms) cudaEventRecord(eng->ev_start, eng->stream);
+            ptx_tc_megakernel_generate<<<grid, PTX_TC_THREADS, eng->smem_ptx_tc, eng->stream>>>(
+                W, WM, eng->d_prompt_ids, prompt_len, batch_size, n_gen, temperature, seed,
+                eng->d_tc_H1, eng->d_tc_H2, eng->d_out_tokens
+            );
+            if (out_kernel_ms) cudaEventRecord(eng->ev_stop, eng->stream);
+        }
     } else {
         bool needs_tc_reset = (prompt_len > 12) || (prompt_len + n_gen - 1 > PERIOD);
         if (out_kernel_ms) cudaEventRecord(eng->ev_start, eng->stream);
@@ -558,11 +746,29 @@ DAUGHTER_API int daughter_generate_batch(
         if (out_kernel_ms) cudaEventRecord(eng->ev_stop, eng->stream);
     }
 
-    cudaMemcpyAsync(out_tokens, eng->d_out_tokens, total_out * sizeof(int), cudaMemcpyDeviceToHost, eng->stream);
+    bool used_pinned = false;
+    if (total_out >= 65536) {
+        if (total_out > eng->cap_out_pinned) {
+            if (eng->h_out_pinned) { cudaFreeHost(eng->h_out_pinned); eng->h_out_pinned = nullptr; eng->cap_out_pinned = 0; }
+            if (cudaMallocHost(&eng->h_out_pinned, total_out * sizeof(int)) == cudaSuccess) {
+                eng->cap_out_pinned = total_out;
+            }
+        }
+        if (eng->h_out_pinned && total_out <= eng->cap_out_pinned) {
+            cudaMemcpyAsync(eng->h_out_pinned, eng->d_out_tokens, total_out * sizeof(int), cudaMemcpyDeviceToHost, eng->stream);
+            used_pinned = true;
+        }
+    }
+    if (!used_pinned) {
+        cudaMemcpyAsync(out_tokens, eng->d_out_tokens, total_out * sizeof(int), cudaMemcpyDeviceToHost, eng->stream);
+    }
     cudaError_t err = cudaStreamSynchronize(eng->stream);
     if (err != cudaSuccess) {
         fprintf(stderr, "[daughter_ptx] CUDA error: %s\n", cudaGetErrorString(err));
         return static_cast<int>(err);
+    }
+    if (used_pinned) {
+        std::memcpy(out_tokens, eng->h_out_pinned, total_out * sizeof(int));
     }
     if (out_kernel_ms) cudaEventElapsedTime(out_kernel_ms, eng->ev_start, eng->ev_stop);
     return 0;
@@ -640,12 +846,34 @@ DAUGHTER_API int daughter_forward(
 
     ModelWeights<__half> W{eng->d_weights_fp16};
     MMAWeights WM{eng->d_weights_mma};
-    int grid = (batch_size + PTX_TC_M - 1) / PTX_TC_M;
-    if (out_kernel_ms) cudaEventRecord(eng->ev_start, eng->stream);
-    ptx_tc_megakernel_forward<<<grid, PTX_TC_THREADS, eng->smem_ptx_tc, eng->stream>>>(
-        W, WM, eng->d_prompt_ids, batch_size, seq_len, eng->d_tc_H1, eng->d_tc_H2, eng->d_out_logprobs
-    );
-    if (out_kernel_ms) cudaEventRecord(eng->ev_stop, eng->stream);
+    if (eng->use_b5_pipeline && batch_size >= 1024) {
+        if (!ensure_b5_scratch(eng, batch_size)) return -4;
+        int g8  = (batch_size + 7) / 8;
+        int g64 = (batch_size + 63) / 64;
+        cudaStream_t st = eng->stream;
+        if (out_kernel_ms) cudaEventRecord(eng->ev_start, st);
+        b5_init_forward_window<<<(static_cast<int>(n_in) + 255) / 256, 256, 0, st>>>(
+            eng->d_prompt_ids, eng->d_b5_win, batch_size, seq_len
+        );
+        for (int t = 0; t < seq_len; ++t) {
+            b5_k1_l0_attn<<<g8, 256, 0, st>>>(W, eng->d_b5_win, batch_size, t, eng->d_b5_X, eng->d_b5_H0);
+            b5_k2_l0_mlp_l1q<<<g64, 256, B5_K2_SMEM, st>>>(WM, eng->d_b5_H0, eng->d_b5_X, eng->d_tc_H1, eng->d_b5_Q, batch_size, t);
+            b5_k3_l1_flash_tc<<<g8, 256, 0, st>>>(W, eng->d_b5_Q, eng->d_tc_H1, eng->d_b5_ctx, batch_size, t);
+            b5_k4_l1_wvo_mlp_out<<<g64, 256, B5_K4_SMEM, st>>>(W, WM, eng->d_b5_ctx, eng->d_b5_X, eng->d_tc_H2, eng->d_b5_pq, eng->d_b5_log, batch_size, t, true);
+            b5_k5_ptr_sample_tc<2><<<g8, 256, 0, st>>>(
+                W, eng->d_b5_pq, eng->d_tc_H2, eng->d_b5_log, eng->d_b5_win, eng->d_b5_rng,
+                nullptr, eng->d_out_logprobs, batch_size, 0, 0, t, seq_len, 1.0f, false
+            );
+        }
+        if (out_kernel_ms) cudaEventRecord(eng->ev_stop, st);
+    } else {
+        int grid = (batch_size + PTX_TC_M - 1) / PTX_TC_M;
+        if (out_kernel_ms) cudaEventRecord(eng->ev_start, eng->stream);
+        ptx_tc_megakernel_forward<<<grid, PTX_TC_THREADS, eng->smem_ptx_tc, eng->stream>>>(
+            W, WM, eng->d_prompt_ids, batch_size, seq_len, eng->d_tc_H1, eng->d_tc_H2, eng->d_out_logprobs
+        );
+        if (out_kernel_ms) cudaEventRecord(eng->ev_stop, eng->stream);
+    }
 
     cudaMemcpyAsync(out_logprobs, eng->d_out_logprobs, n_out * sizeof(float), cudaMemcpyDeviceToHost, eng->stream);
     cudaError_t err = cudaStreamSynchronize(eng->stream);
