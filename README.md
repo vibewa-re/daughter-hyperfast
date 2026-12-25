@@ -110,8 +110,25 @@ Prebuilt releases include two files that should stay in the same directory:
 | `--precision <mode>` | `auto` | Kernel selection: `auto` (`fp16` for `B < 320`, `fp16_tc` for `B ≥ 320`), `fp16`, `fp16_tc`, `fp32`, or `coop` |
 | `--no-prompt` | off | Print only generated characters (omit prompt prefix) |
 | `--stats` | off | Print model load time, kernel time, wall time, and `tok/s` to `stderr` |
+| `--api` | off | Start zero-dependency OpenAI v1 HTTP API server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`) |
+| `--host <addr>` | `127.0.0.1` | Bind address for `--api` (use `0.0.0.0` to accept external connections) |
+| `--port <int>` | `8000` | TCP port for `--api` |
 | `--bench` | off | Run single-stream, batched, and `forward()` benchmarks |
 | `-h, --help` | — | Print help and exit |
+
+### OpenAI v1 Chat Completions API Server (`--api`)
+
+```bash
+./daughter -m ./daughter-eim1 --api --port 8000
+```
+
+Supports `POST /v1/chat/completions` (non-streaming JSON and `stream: true` SSE with `stream_options.include_usage`), `POST /v1/completions`, `GET /v1/models`, `GET /health`, CORS `OPTIONS`, `n` batched choices (mapped directly to GPU batch size), `max_tokens`/`max_completion_tokens`, `temperature` (`0` = greedy), `seed`, and `stop` sequences.
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"daughter-eim1","messages":[{"role":"user","content":"~今夜的月"}],"max_tokens":80,"temperature":0.85}'
+```
 
 ---
 
