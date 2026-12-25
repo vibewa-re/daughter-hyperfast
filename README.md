@@ -1,59 +1,40 @@
-# Daughter Engine — AVX2+FMA3+F16C CPU & CUDA/PTX GPU (`avx2-engine` branch)
+# Daughter Engine — Pure-CPU AVX2 + FMA3 + F16C + ASM (`avx2-engine` branch)
 
-Hyperfast, zero-Python / zero-PyTorch native inference engines for **Daughter (EIM1)**—the Chinese character-level poetry transformer (`Sauers/daughter-eim1`):
+Hyperfast, zero-CUDA / zero-GPU / zero-PyTorch native CPU inference engine for **Daughter (EIM1)**—the Chinese character-level poetry transformer (`Sauers/daughter-eim1`).
 
-- **Pure-CPU AVX2 + FMA3 + F16C + Raw x86-64 ASM Engine (`daughter_cpu`):** Zero GPU / zero CUDA toolkit required. Runs on any x86-64 CPU with AVX2 + FMA3 + F16C (AMD Zen/Zen 2/Zen 3/Zen 4/Zen 5, Intel Haswell/Skylake/Alder Lake/Raptor Lake+). Features **hand-written zero-spill x86-64 6×16 GEMM assembly** (`ml64` on Windows, GAS on Linux), L2-resident prescaled FP16 weights (`480 KB` active matmul weights fit inside a single Zen 3 core's `512 KB` L2 cache), log-merged pointer-copy softmax, and a lock-free sense-reversing spin-barrier for multi-core single-stream (`B=1`) decoding.
-- **Fused CUDA & Raw Ampere Inline-PTX Megakernel Engine (`daughter`):** Retains the full `ptx-engine` GPU backend (NVIDIA Ampere `sm_80`/`sm_86`+) for massive GPU batching (`24.8M tok/s` on RTX 3080 Ti).
+Runs on any x86-64 CPU with **AVX2 + FMA3 + F16C** (AMD Zen/Zen 2/Zen 3/Zen 4/Zen 5, Intel Haswell/Skylake/Alder Lake/Raptor Lake+). Features **hand-written zero-spill x86-64 6×16 GEMM assembly** (`ml64` on Windows, GAS on Linux), L2-resident prescaled FP16 weights (`480 KB` active matmul weights fit inside a single Zen 3 core's `512 KB` L2 cache), log-merged pointer-copy softmax, a lock-free sense-reversing spin-barrier for multi-core single-stream (`B=1`) decoding, and a built-in OpenAI v1 `--api` server.
+
+*(For the GPU engines, see the `cuda` branch for CUDA C++ and the `ptx-engine` branch for raw Ampere inline-PTX.)*
 
 ---
 
-## Benchmarks (AMD Ryzen 5 5600X CPU + NVIDIA RTX 3080 Ti GPU)
-
-### 1. Pure-CPU AVX2+FMA3+F16C Engine (`Ryzen 5 5600X`, 6 cores / 12 threads, ZERO GPU)
+## Benchmarks (AMD Ryzen 5 5600X, 6 cores / 12 threads — ZERO GPU)
 
 | Workload | Shipped `daughter.py` (CPU `fp64`) | **AVX2+F16C + ASM (`FP16`)** | **AVX2+ASM (`FP32`)** | Speedup vs Shipped CPU |
 |---|---:|---:|---:|---:|
-| Single-stream `B=1, n=80` *(6T spin-barrier)* | `416 tok/s` (`192.1 ms`) | **`129,702 tok/s`** (`0.617 ms`, `7.71 µs/tok`) | `113,475 tok/s` (`0.705 ms`) | **312×** *(2× faster than 3080 Ti `B=1`!)* |
+| Single-stream `B=1, n=80` *(6T spin-barrier)* | `416 tok/s` (`192.1 ms`) | **`129,702 tok/s`** (`0.617 ms`, `7.71 µs/tok`) | `113,475 tok/s` (`0.705 ms`) | **312×** |
 | Single-stream `B=1, n=80` *(1T single-core)* | `416 tok/s` (`192.1 ms`) | **`71,910–83,516 tok/s`** (`0.96–1.11 ms`) | `61,190 tok/s` (`1.307 ms`) | **173×–201×** |
 | Single-stream `B=1, n=124` *(6T)* | `336 tok/s` (`369.2 ms`) | **`109,145 tok/s`** (`1.136 ms`, `9.16 µs/tok`) | `110,704 tok/s` (`1.120 ms`) | **325×** |
-| Single-stream `B=1, n=500` *(6T, 6 resets)* | `296 tok/s` (`1,691 ms`) | **`91,984 tok/s`** (`5.436 ms`, `10.87 µs/tok`) | `85,009 tok/s` (`5.882 ms`) | **311×** *(1.8× faster than 3080 Ti `B=1`!)* |
-| Single-stream `B=1, n=2000` *(6T, 30 resets)* | ~`295 tok/s` (`~6,780 ms`) | **`89,313 tok/s`** (`22.39 ms`, `11.20 µs/tok`) | `82,009 tok/s` (`24.39 ms`) | **303×** *(1.77× faster than 3080 Ti `B=1`!)* |
+| Single-stream `B=1, n=500` *(6T, 6 resets)* | `296 tok/s` (`1,691 ms`) | **`91,984 tok/s`** (`5.436 ms`, `10.87 µs/tok`) | `85,009 tok/s` (`5.882 ms`) | **311×** |
+| Single-stream `B=1, n=2000` *(6T, 30 resets)* | ~`295 tok/s` (`~6,780 ms`) | **`89,313 tok/s`** (`22.39 ms`, `11.20 µs/tok`) | `82,009 tok/s` (`24.39 ms`) | **303×** |
 | Batched `B=72, n=80` *(12T lockstep ASM)* | — | **`671,250 tok/s`** (`8.58 ms`) | `648,495 tok/s` (`8.88 ms`) | **1,612×** |
 | Batched `B=432, n=80` *(12T lockstep ASM)* | — | **`759,864 tok/s`** (`45.48 ms`) | `730,377 tok/s` (`47.32 ms`) | **1,825×** |
 | Steady-state `B=72, n=500` *(12T, 6 resets)* | — | **`426,338 tok/s`** (`84.44 ms`) | `395,758 tok/s` (`90.97 ms`) | **1,442×** |
 | `forward(B=64, T=128)` *(12T)* | `336 seq/s` (`190.5 ms`) | **`5,076 seq/s`** (`12.61 ms`, `649.7k pos/s`) | `4,940 seq/s` (`12.96 ms`) | **15.1×** |
 
-> **Why is `B=1` faster on a Ryzen 5 5600X CPU (`129.7k tok/s` / `92.0k tok/s` sustained) than on an RTX 3080 Ti (`60.9k–63.8k tok/s` / `50.4k tok/s` sustained)?**
-> At `B=1`, Daughter has only `480 KB` of active FP16 matmul weights (`1920 × 128 × 2 B`). On Zen 3 at 4.65 GHz, splitting rows across 6 physical cores puts only **`80 KB/core`** inside each core's private 12-cycle `512 KB` L2 cache with zero PCIe/WDDM launch overhead and ~200 ns single-CCX spin-barriers—outpacing single-block GPU execution. Once batched (`B ≥ 64`), the GPU's 80 SMs and Tensor Cores pull far ahead (`24.8M tok/s` vs `760k tok/s`).
-
-### 2. Full Comparison: Shipped CPU vs AVX2+ASM CPU vs CUDA C++ vs Raw PTX GPU
-
-| Workload | Shipped `daughter.py` (CPU `fp64`) | **AVX2+ASM CPU (`5600X`)** | CUDA C++ GPU (`3080 Ti`) | Raw PTX GPU (`3080 Ti`) |
-|---|---:|---:|---:|---:|
-| Single-stream `B=1, n=80` | `416 tok/s` | **`129,702 tok/s`** | `63,776 tok/s` | `60,892 tok/s` |
-| Single-stream `B=1, n=500` *(6 resets)* | `296 tok/s` | **`91,984 tok/s`** | `42.1k–44.0k tok/s` | `49.7k–51.9k tok/s` |
-| Single-stream `B=1, n=2000` *(30+ resets)* | ~`295 tok/s` | **`89,313 tok/s`** | `38.8k–40.3k tok/s` | `49.1k–50.4k tok/s` |
-| Peak Batched `n=80` | — | `759,864 tok/s` (`B=432`) | `18.34M tok/s` (`B=7680`) | **`24.80M tok/s`** (`B=3840`) |
-| Steady-state Batched `n=500` | — | `426,338 tok/s` (`B=72`) | `9.77M tok/s` (`B=7680`) | **`12.33M tok/s`** (`B=3840`) |
-| `forward(T=128)` | `336 seq/s` (`B=64`) | `5,076 seq/s` (`B=64`) | `85,078 seq/s` (`B=1024`) | **`107,841 seq/s`** (`B=1024`) |
-
 ---
 
 ## Hardware & Software Requirements
 
-### Pure-CPU AVX2 Engine (`daughter_cpu`)
 - **CPU:** Any x86-64 CPU with **AVX2 + FMA3 + F16C** (2013+ Intel Haswell and newer; all AMD Zen / Ryzen / EPYC CPUs including Ryzen 5 5600X). No AVX-512 required.
 - **GPU / CUDA:** **None required.** Zero GPU driver, zero CUDA toolkit, zero Python/PyTorch runtime dependencies.
 - **RAM:** ~15 MB for weights + thread scratchpads (~6 MB weights total across shared FP32 lookup tables + FP32/FP16 row-major & N16-packed slabs).
-
-### CUDA / PTX GPU Engine (`daughter`, optional)
-- **GPU:** NVIDIA **Ampere (`sm_80` / `sm_86`) or newer** (RTX 30/40/50-series, A100/H100/B200) for raw PTX kernels (`mma.sync.aligned.m16n8k16` + `ldmatrix.x4`).
 
 ---
 
 ## 1. Download the Model Weights
 
-Both engines load `config.json` and `model.safetensors` directly from the `Sauers/daughter-eim1` folder (no conversion step needed):
+`daughter_cpu` loads `config.json` and `model.safetensors` directly from the `Sauers/daughter-eim1` folder (no conversion step needed):
 
 ```bash
 git lfs install
@@ -171,14 +152,11 @@ g++ -O3 -mavx2 -mfma -mf16c -mbmi2 -std=c++17 -pthread \
 
 ### OpenAI v1 Chat Completions API Server (`--api`)
 
-Start the server on either the AVX2 CPU engine (`daughter_cpu`) or the CUDA/PTX GPU engine (`daughter`):
+Start the server on the AVX2 CPU engine (`daughter_cpu`):
 
 ```bash
 # Pure-CPU AVX2+ASM server (default http://127.0.0.1:8000)
 ./build/daughter_cpu -m ./daughter-eim1 --api --port 8000
-
-# Or CUDA/PTX GPU server
-./build/daughter -m ./daughter-eim1 --api --port 8000
 ```
 
 Supports `POST /v1/chat/completions` (non-streaming JSON and `stream: true` SSE with `stream_options.include_usage`), `POST /v1/completions`, `GET /v1/models`, `GET /health`, CORS `OPTIONS`, `n` batched choices, `max_tokens`/`max_completion_tokens`, `temperature` (`0` = greedy), `seed`, and `stop` sequences.
@@ -260,17 +238,6 @@ Verified results on Ryzen 5 5600X:
 - `forward(fp16, B=8, T=128)`: `max_abs = 1.44e-3`, `mean_abs = 2.03e-4`, `max_KL = 4.74e-7`, `top1 = 100.00%`
 - Greedy generation: **100% character-for-character exact** across `n=80`, `n=260` (3 resets), and `P=141 > 128` across single-core `1T`, multi-core spin-barrier `4T`/`6T`, and lockstep batched `B=20` in both `fp32` and `fp16`.
 - Batched sampling (`B=96, n=200`): `0` unknown tokens, `96/96` unique sequences.
-
----
-
-## 6. Optional: Building & Using the CUDA / PTX GPU Engine
-
-The full `ptx-engine` CUDA/PTX backend remains available alongside the CPU engine:
-
-- **Windows:** `powershell -ExecutionPolicy Bypass -File .\build.ps1` (or `-MultiArch`) → `build\daughter.exe`
-- **Linux:** `./build.sh` (or `MULTI_ARCH=1 ./build.sh`) → `build/daughter`
-- **Python wrapper:** [daughter_cuda.py](daughter_cuda.py) (`DaughterCUDA`)
-- **GPU verification:** `python verify_and_bench.py`
 
 ---
 
