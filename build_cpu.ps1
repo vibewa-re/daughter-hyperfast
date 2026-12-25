@@ -57,7 +57,7 @@ ml64 /nologo /c /Fo"$asmObj" "$asmSrc"
 if errorlevel 1 exit /b 1
 cl /nologo /O2 /Oi /Ot /arch:AVX2 /EHsc /std:c++17 /W3 /LD /DDAUGHTER_HAS_ASM_GEMM=1 /I"$Root\src" "$cpuSrc" "$asmObj" /Fe:"$dllOut" /Fo:"$BuildDir\daughter_cpu.obj" /link /IMPLIB:"$libOut"
 if errorlevel 1 exit /b 1
-cl /nologo /O2 /arch:AVX2 /EHsc /std:c++17 /W3 /I"$Root\src" "$cliSrc" "$libOut" shell32.lib /Fe:"$exeOut" /Fo:"$BuildDir\cpu_cli.obj"
+cl /nologo /O2 /arch:AVX2 /EHsc /std:c++17 /W3 /I"$Root\src" "$cliSrc" "$libOut" shell32.lib ws2_32.lib /Fe:"$exeOut" /Fo:"$BuildDir\cpu_cli.obj"
 if errorlevel 1 exit /b 1
 "@ | Set-Content -Encoding ASCII $batFile
 

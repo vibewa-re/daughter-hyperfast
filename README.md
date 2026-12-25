@@ -163,8 +163,46 @@ g++ -O3 -mavx2 -mfma -mf16c -mbmi2 -std=c++17 -pthread \
 | `--threads <int>` | `0` (auto) | Worker threads (`0` = auto; `B=1` caps spin-barrier to physical cores ≤ 6; `1` = single-core) |
 | `--no-prompt` | off | Print only generated characters |
 | `--stats` | off | Print load time, run time, and `tok/s` to `stderr` |
+| `--api` | off | Start zero-dependency OpenAI v1 HTTP API server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`) |
+| `--host <addr>` | `127.0.0.1` | Bind address for `--api` (use `0.0.0.0` to accept external connections) |
+| `--port <int>` | `8000` | TCP port for `--api` |
 | `--bench` | off | Run `B=1` thread-scaling, batched `n=80`/`n=500`, and `forward()` benchmarks |
 | `-h, --help` | — | Print help and exit |
+
+### OpenAI v1 Chat Completions API Server (`--api`)
+
+Start the server on either the AVX2 CPU engine (`daughter_cpu`) or the CUDA/PTX GPU engine (`daughter`):
+
+```bash
+# Pure-CPU AVX2+ASM server (default http://127.0.0.1:8000)
+./build/daughter_cpu -m ./daughter-eim1 --api --port 8000
+
+# Or CUDA/PTX GPU server
+./build/daughter -m ./daughter-eim1 --api --port 8000
+```
+
+Supports `POST /v1/chat/completions` (non-streaming JSON and `stream: true` SSE with `stream_options.include_usage`), `POST /v1/completions`, `GET /v1/models`, `GET /health`, CORS `OPTIONS`, `n` batched choices, `max_tokens`/`max_completion_tokens`, `temperature` (`0` = greedy), `seed`, and `stop` sequences.
+
+**Example with `curl`:**
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"daughter-eim1","messages":[{"role":"user","content":"~今夜的月"}],"max_tokens":80,"temperature":0.85,"stream":false}'
+```
+
+**Example with the official `openai` Python SDK:**
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="not-needed")
+resp = client.chat.completions.create(
+    model="daughter-eim1",
+    messages=[{"role": "user", "content": "~今夜的月"}],
+    max_tokens=80,
+    temperature=0.85,
+)
+print(resp.choices[0].message.content)
+```
 
 ---
 
