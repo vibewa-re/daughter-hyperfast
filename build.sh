@@ -42,7 +42,7 @@ echo "Building libdaughter_engine.so (${ARCH_FLAGS[*]})..."
     -o "$BUILD_DIR/libdaughter_engine.so" -lcudart
 
 echo "Building daughter CLI..."
-"$CXX" -O3 -std=c++17 \
+"$CXX" -O3 -std=c++17 -pthread \
     -I"$ROOT/src" \
     "$ROOT/src/bench_cli.cpp" \
     -L"$BUILD_DIR" -ldaughter_engine \

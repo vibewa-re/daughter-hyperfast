@@ -86,7 +86,7 @@ if errorlevel 1 exit /b 1
 set "PATH=$CudaPath\bin;$CudaPath\bin\x86_64;%PATH%"
 nvcc -O3 $archFlags -std=c++17 -allow-unsupported-compiler --use_fast_math --ptxas-options=-v -I"$CudaPath\include" -I"$Root\src" -L"$CudaPath\lib\x64" --shared "$cuSrc" -o "$dllOut" -lcudart
 if errorlevel 1 exit /b 1
-cl /nologo /O2 /EHsc /std:c++17 /I"$Root\src" "$cliSrc" "$libOut" shell32.lib /Fe:"$exeOut" /Fo:"$BuildDir\bench_cli.obj"
+cl /nologo /O2 /EHsc /std:c++17 /I"$Root\src" "$cliSrc" "$libOut" shell32.lib ws2_32.lib /Fe:"$exeOut" /Fo:"$BuildDir\bench_cli.obj"
 if errorlevel 1 exit /b 1
 "@ | Set-Content -Encoding ASCII $batFile
 

@@ -1,4 +1,5 @@
 #include "daughter_engine.h"
+#include "openai_api_server.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -40,6 +41,11 @@ static void print_help(const char* prog) {
         "      --no-prompt         Print only newly generated characters (omit prompt prefix)\n"
         "      --stats             Print timing and throughput stats to stderr\n"
         "\n"
+        "API server mode (OpenAI v1 /v1/chat/completions):\n"
+        "      --api               Start OpenAI-compatible HTTP API server\n"
+        "      --host <addr>       Bind address for --api (default: 127.0.0.1)\n"
+        "      --port <int>        TCP port for --api (default: 8000)\n"
+        "\n"
         "Benchmark mode:\n"
         "      --bench             Run full single-stream, batched, and forward() benchmarks\n"
         "  -h, --help              Show this help message\n"
@@ -48,8 +54,9 @@ static void print_help(const char* prog) {
         "  %s -m ./daughter-eim1 -p \"~今夜的月\" -n 80 -t 0.85 -s 42 --stats\n"
         "  %s -m ./daughter-eim1 -p \"~\" -b 10 -n 80 -t 0.85 -s 0\n"
         "  %s -m ./daughter-eim1 -p \"~今夜的月\" -n 120 -t 0 --precision fp32\n"
+        "  %s -m ./daughter-eim1 --api --port 8000\n"
         "  %s -m ./daughter-eim1 --bench\n",
-        prog, prog, prog, prog, prog
+        prog, prog, prog, prog, prog, prog
     );
 }
 
@@ -238,6 +245,9 @@ int main(int argc, char** argv) {
     bool no_prompt = false;
     bool show_stats = false;
     bool bench_mode = false;
+    bool api_mode = false;
+    std::string api_host = "127.0.0.1";
+    int api_port = 8000;
 
     for (size_t i = 1; i < args.size(); ++i) {
         const std::string& a = args[i];
@@ -277,6 +287,12 @@ int main(int argc, char** argv) {
             show_stats = true;
         } else if (a == "--bench") {
             bench_mode = true;
+        } else if (a == "--api") {
+            api_mode = true;
+        } else if (a == "--host") {
+            api_host = need_val(a.c_str());
+        } else if (a == "--port") {
+            api_port = std::atoi(need_val(a.c_str()).c_str());
         } else if (!a.empty() && a[0] != '-') {
             // Positional model_dir shorthand (backwards compatible)
             model_dir = a;
@@ -320,6 +336,58 @@ int main(int argc, char** argv) {
 
     if (bench_mode) {
         int rc = run_benchmarks(eng, load_ms);
+        daughter_destroy(eng);
+        return rc;
+    }
+
+    if (api_mode) {
+        daughter_api::ServerConfig cfg;
+        cfg.host = api_host;
+        cfg.port = api_port;
+        cfg.model_id = "daughter-eim1";
+        cfg.engine_name = "ptx-cuda";
+        cfg.default_max_tokens = n_gen;
+        cfg.default_temperature = temperature;
+        cfg.base_seed = seed;
+
+        auto gen_fn = [&](const std::string& p_utf8, int bsz, int max_tok, float temp, uint64_t req_seed) {
+            daughter_api::GenResult out;
+            std::vector<int> pids(p_utf8.size() + 4);
+            int pl = daughter_encode(eng, p_utf8.c_str(), pids.data(), static_cast<int>(pids.size()));
+            if (pl <= 0) {
+                pids.resize(1);
+                pids[0] = 0; // '~'
+                pl = 1;
+            } else {
+                pids.resize(pl);
+            }
+            out.prompt_tokens = pl;
+            out.completion_tokens_per_choice = max_tok;
+
+            std::vector<int> toks(static_cast<size_t>(bsz) * static_cast<size_t>(max_tok));
+            float kms = 0.0f;
+            int rc = daughter_generate_batch(
+                eng, pids.data(), pl, bsz, max_tok, temp, req_seed, precision, toks.data(), &kms
+            );
+            out.rc = rc;
+            out.elapsed_ms = static_cast<double>(kms);
+            if (rc != 0) {
+                out.error_msg = "daughter_generate_batch failed with code " + std::to_string(rc);
+                return out;
+            }
+            std::vector<char> dbuf(static_cast<size_t>(max_tok) * 4 + 16);
+            out.choices.reserve(bsz);
+            for (int b = 0; b < bsz; ++b) {
+                int nb = daughter_decode(
+                    eng, toks.data() + static_cast<size_t>(b) * max_tok, max_tok,
+                    dbuf.data(), static_cast<int>(dbuf.size())
+                );
+                out.choices.emplace_back(dbuf.data(), static_cast<size_t>(nb));
+            }
+            return out;
+        };
+
+        int rc = daughter_api::run_openai_server(cfg, gen_fn);
         daughter_destroy(eng);
         return rc;
     }
