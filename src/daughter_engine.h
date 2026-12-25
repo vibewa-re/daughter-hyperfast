@@ -21,10 +21,12 @@ typedef struct DaughterEngine DaughterEngine;
 
 typedef enum DaughterPrecision {
     DAUGHTER_FP32 = 0,          // Exact FP32 weights + FP32 KV + FP32 math (~3e-6 vs fp64)
-    DAUGHTER_FP16 = 1,          // 1024-thread __hfma2 smem-KV persistent megakernel (best B=1..80)
-    DAUGHTER_FP16_TC = 2,       // Batched Ampere Tensor Core + Online Flash-Attention (best B>80)
+    DAUGHTER_FP16 = 1,          // 1024-thread __hfma2 smem-KV persistent megakernel (CUDA C++)
+    DAUGHTER_FP16_TC = 2,       // Batched Ampere Tensor Core + Online Flash-Attention (CUDA C++ WMMA)
     DAUGHTER_FP16_COOP = 3,     // 8-SM Cooperative B=1 megakernel (experimental)
-    DAUGHTER_AUTO = 4           // Auto-selects fastest kernel for the given batch_size
+    DAUGHTER_AUTO = 4,          // Auto-selects fastest kernel for the given batch_size
+    DAUGHTER_PTX_B1 = 5,        // Raw PTX 1024-thread bank-free megakernel + PTX MMA 64-tok reset
+    DAUGHTER_PTX_TC = 6         // Raw PTX mma.sync.m16n8k16 + ldmatrix.x4 + 3-block/SM FlashAttn
 } DaughterPrecision;
 
 // Create & load model from folder containing model.safetensors and config.json.

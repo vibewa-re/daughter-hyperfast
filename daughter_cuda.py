@@ -11,6 +11,8 @@ PRECISION_FP16 = 1
 PRECISION_FP16_TC = 2
 PRECISION_FP16_COOP = 3
 PRECISION_AUTO = 4
+PRECISION_PTX_B1 = 5
+PRECISION_PTX_TC = 6
 
 
 def _load_lib():
@@ -142,6 +144,10 @@ class DaughterCUDA:
             return PRECISION_FP16_COOP
         if precision == "auto":
             return PRECISION_AUTO
+        if precision in ("ptx", "ptx_b1"):
+            return PRECISION_PTX_B1
+        if precision == "ptx_tc":
+            return PRECISION_PTX_TC
         raise ValueError(f"Unknown precision: {precision}")
 
     def generate(

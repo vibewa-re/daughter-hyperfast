@@ -36,7 +36,7 @@ static void print_help(const char* prog) {
         "  -t, --temp <float>      Sampling temperature; 0 = greedy argmax (default: 0.85)\n"
         "  -s, --seed <uint64>     RNG seed (default: 0)\n"
         "  -b, --batch <int>       Number of independent sequences to generate (default: 1)\n"
-        "      --precision <mode>  auto (default), fp16, fp16_tc, fp32, coop\n"
+        "      --precision <mode>  auto (default), ptx_b1, ptx_tc, fp16, fp16_tc, fp32, coop\n"
         "      --no-prompt         Print only newly generated characters (omit prompt prefix)\n"
         "      --stats             Print timing and throughput stats to stderr\n"
         "\n"
@@ -55,6 +55,8 @@ static void print_help(const char* prog) {
 
 static bool parse_precision(const std::string& s, DaughterPrecision& out) {
     if (s == "auto") { out = DAUGHTER_AUTO; return true; }
+    if (s == "ptx" || s == "ptx_b1") { out = DAUGHTER_PTX_B1; return true; }
+    if (s == "ptx_tc") { out = DAUGHTER_PTX_TC; return true; }
     if (s == "fp16") { out = DAUGHTER_FP16; return true; }
     if (s == "fp16_tc" || s == "tc") { out = DAUGHTER_FP16_TC; return true; }
     if (s == "fp32") { out = DAUGHTER_FP32; return true; }
@@ -148,43 +150,50 @@ static int run_benchmarks(DaughterEngine* eng, double load_ms) {
         printf("Sample poem (FP16, seed=42, kernel=%.3f ms):\n%s\n\n", kms, buf);
     }
 
-    // Warm up GPU P0 boost clocks before timing B=1 latency
+    // Warm up GPU P0 boost clocks thoroughly before timing B=1 latency
     {
-        std::vector<int> warm(256 * 80);
-        for (int i = 0; i < 10; ++i) {
-            daughter_generate_batch(eng, prompt.data(), plen, 256, 80, 0.85f, i, DAUGHTER_FP16_TC, warm.data(), nullptr);
+        std::vector<int> warm(2560 * 80);
+        for (int i = 0; i < 15; ++i) {
+            daughter_generate_batch(eng, prompt.data(), plen, 2560, 80, 0.85f, i, DAUGHTER_PTX_TC, warm.data(), nullptr);
         }
     }
 
-    printf("=== Single-Stream Autoregressive Generation (B=1) ===\n");
+    printf("=== Single-Stream Autoregressive Generation (B=1): PTX vs CUDA C++ ===\n");
     for (int n : {80, 124, 500, 2000}) {
-        bench_gen(eng, prompt, 1, n, DAUGHTER_FP16,      "FP16", 5, 25);
-        bench_gen(eng, prompt, 1, n, DAUGHTER_FP32,      "FP32", 3, 15);
-        bench_gen(eng, prompt, 1, n, DAUGHTER_FP16_COOP, "COOP", 5, 15);
+        bench_gen(eng, prompt, 1, n, DAUGHTER_PTX_B1, "PTX1", 5, 25);
+        bench_gen(eng, prompt, 1, n, DAUGHTER_FP16,   "FP16", 5, 25);
+        bench_gen(eng, prompt, 1, n, DAUGHTER_FP32,   "FP32", 3, 15);
     }
 
-    printf("\n=== Batched Autoregressive Generation (n=80) ===\n");
-    for (int B : {1, 8, 64, 80, 160, 320, 1024}) {
-        bench_gen(eng, prompt, B, 80, DAUGHTER_FP16, "FP16", 2, 7);
+    printf("\n=== Batched Autoregressive Generation (n=80): PTX1 vs FP16 ===\n");
+    for (int B : {1, 8, 64, 80, 160, 320}) {
+        bench_gen(eng, prompt, B, 80, DAUGHTER_PTX_B1, "PTX1", 2, 7);
+        bench_gen(eng, prompt, B, 80, DAUGHTER_FP16,   "FP16", 2, 7);
     }
-    printf("\n=== Batched Autoregressive Generation — Tensor Core + FlashAttn (n=80) ===\n");
-    for (int B : {16, 64, 256, 640, 1280, 2560, 5120, 10240}) {
+    printf("\n=== Batched Autoregressive Generation — Tensor Core + FlashAttn (n=80): PTX vs WMMA ===\n");
+    for (int B : {64, 256, 640, 1280, 2560, 3840, 5120, 7680, 10240}) {
+        bench_gen(eng, prompt, B, 80, DAUGHTER_PTX_TC,  "PTXT", 2, 7);
         bench_gen(eng, prompt, B, 80, DAUGHTER_FP16_TC, "TC16", 2, 7);
     }
-    printf("\n=== Batched Autoregressive Generation (n=500, steady-state with window resets) ===\n");
+    printf("\n=== Batched Autoregressive Generation (n=500, with 6x 128->64 window resets): PTX1 vs FP16 ===\n");
     for (int B : {1, 8, 80, 320}) {
-        bench_gen(eng, prompt, B, 500, DAUGHTER_FP16, "FP16", 2, 5);
+        bench_gen(eng, prompt, B, 500, DAUGHTER_PTX_B1, "PTX1", 2, 5);
+        bench_gen(eng, prompt, B, 500, DAUGHTER_FP16,   "FP16", 2, 5);
     }
-    printf("\n=== Batched Autoregressive Generation — Tensor Core + FlashAttn (n=500) ===\n");
-    for (int B : {256, 1280, 2560, 5120}) {
+    printf("\n=== Batched Autoregressive Generation — Tensor Core + FlashAttn (n=500): PTX vs WMMA ===\n");
+    for (int B : {256, 1280, 2560, 3840, 5120, 7680}) {
+        bench_gen(eng, prompt, B, 500, DAUGHTER_PTX_TC,  "PTXT", 2, 5);
         bench_gen(eng, prompt, B, 500, DAUGHTER_FP16_TC, "TC16", 2, 5);
     }
 
-    printf("\n=== Batched forward() [T=128] ===\n");
+    printf("\n=== Batched forward() [T=128]: PTX vs WMMA ===\n");
     for (int B : {1, 8, 64, 256, 1024}) {
         bench_fwd(eng, B, 128, DAUGHTER_FP32, "FP32", 2, 7);
         bench_fwd(eng, B, 128, DAUGHTER_FP16, "FP16", 2, 7);
-        if (B >= 64) bench_fwd(eng, B, 128, DAUGHTER_FP16_TC, "TC16", 2, 7);
+        if (B >= 64) {
+            bench_fwd(eng, B, 128, DAUGHTER_PTX_TC,  "PTXT", 2, 7);
+            bench_fwd(eng, B, 128, DAUGHTER_FP16_TC, "TC16", 2, 7);
+        }
     }
     return 0;
 }
@@ -259,7 +268,7 @@ int main(int argc, char** argv) {
         } else if (a == "--precision") {
             std::string ps = need_val(a.c_str());
             if (!parse_precision(ps, precision)) {
-                fprintf(stderr, "Unknown precision '%s' (expected: auto, fp16, fp16_tc, fp32, coop)\n", ps.c_str());
+                fprintf(stderr, "Unknown precision '%s' (expected: auto, ptx_b1, ptx_tc, fp16, fp16_tc, fp32, coop)\n", ps.c_str());
                 return 2;
             }
         } else if (a == "--no-prompt") {

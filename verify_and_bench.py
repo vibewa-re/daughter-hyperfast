@@ -50,7 +50,7 @@ def main():
         ids = ref64.encode(p)
         with torch.no_grad():
             ref_lp = ref64.forward(torch.tensor([ids]))[0]  # [T, 384] float64
-        for prec in ("fp32", "fp16", "fp16_tc"):
+        for prec in ("fp32", "fp16", "fp16_tc", "ptx_tc"):
             out_arr, kms = eng.forward_ids([ids], precision=prec)
             got = torch.tensor(list(out_arr), dtype=torch.float64).view(len(ids), 384)
             diff = (got - ref_lp).abs()
@@ -70,7 +70,7 @@ def main():
     rand_ids = torch.randint(0, 384, (8, 128))
     with torch.no_grad():
         ref_b = ref64.forward(rand_ids)
-    for prec in ("fp32", "fp16", "fp16_tc"):
+    for prec in ("fp32", "fp16", "fp16_tc", "ptx_tc"):
         out_arr, kms = eng.forward_ids(rand_ids.tolist(), precision=prec)
         got = torch.tensor(list(out_arr), dtype=torch.float64).view(8, 128, 384)
         diff = (got - ref_b).abs()
@@ -89,7 +89,7 @@ def main():
         ("long-prompt > 128 (P=140, n=100)", ("~今夜的月亮。誰繡他也在。還愛。" * 10)[:140], 100),
     ]:
         ref_txt = ref_greedy_generate(ref64, prompt, n)
-        for prec in ("fp32", "fp16", "fp16_tc", "fp16_coop"):
+        for prec in ("fp32", "fp16", "fp16_tc", "ptx_b1", "ptx_tc"):
             got_txt = eng.generate(prompt, n=n, temperature=0.0, seed=0, precision=prec)
             matches = sum(a == b for a, b in zip(ref_txt, got_txt))
             exact = (ref_txt == got_txt)
@@ -98,7 +98,7 @@ def main():
                 assert exact, f"FP32 greedy mismatch!\nREF: {ref_txt}\nGOT: {got_txt}"
 
     print("\n=== 5. Verify Temperature Sampling (never emits unknown token id=1, diverse seeds) ===")
-    for prec in ("fp16", "fp16_tc"):
+    for prec in ("fp16", "fp16_tc", "ptx_b1", "ptx_tc"):
         outs = eng.generate_batch("~今夜的月", batch_size=256, n=200, temperature=0.85, seed=7, precision=prec, decode_text=False)
         n_unk = sum(1 for x in outs if x == 1)
         unique_seqs = len({tuple(outs[b * 200 : (b + 1) * 200]) for b in range(256)})

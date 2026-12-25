@@ -4,6 +4,9 @@
 #include "tc_megakernel.cuh"
 #include "coop_b1_kernel.cuh"
 #include "fp16_1024_kernel.cuh"
+#include "ptx_primitives.cuh"
+#include "ptx_tc_megakernel.cuh"
+#include "ptx_b1_megakernel.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -1347,7 +1350,8 @@ struct DaughterEngine {
     std::unordered_map<std::string, int> tok2id;
 
     float*  d_weights_fp32 = nullptr;
-    __half* d_weights_fp16 = nullptr;
+    __half* d_weights_fp16 = nullptr; // Contiguous [FP16 weights | MMA uint4 weights]
+    uint4*  d_weights_mma  = nullptr; // Alias inside d_weights_fp16 allocation (L2-pinned together!)
 
     int*    d_prompt_ids     = nullptr; size_t cap_prompt_ids = 0;
     int*    d_prompt_offsets = nullptr; size_t cap_prompt_meta = 0;
@@ -1368,6 +1372,8 @@ struct DaughterEngine {
     int smem_fp16_fast = 0;
     int smem_fp32 = 0;
     int smem_tc   = 0;
+    int smem_ptx_b1 = 0;
+    int smem_ptx_tc = 0;
     int active_l2_mode = -1;
 };
 
@@ -1399,8 +1405,10 @@ static void pin_weights_l2(DaughterEngine* eng, int mode) {
     if (eng->l2_persist_max <= 0 || eng->active_l2_mode == mode) return;
     cudaStreamAttrValue attr{};
     if (mode == 1) {
+        size_t fp16_bytes = (TOTAL_WEIGHTS * sizeof(__half) + 15) & ~size_t(15);
+        size_t total_half_and_mma = fp16_bytes + TOTAL_MMA_U4 * sizeof(uint4);
         attr.accessPolicyWindow.base_ptr  = eng->d_weights_fp16;
-        attr.accessPolicyWindow.num_bytes = std::min<size_t>(TOTAL_WEIGHTS * sizeof(__half), eng->l2_persist_max);
+        attr.accessPolicyWindow.num_bytes = std::min<size_t>(total_half_and_mma, eng->l2_persist_max);
     } else {
         attr.accessPolicyWindow.base_ptr  = eng->d_weights_fp32;
         attr.accessPolicyWindow.num_bytes = std::min<size_t>(TOTAL_WEIGHTS * sizeof(float), eng->l2_persist_max);
@@ -1535,19 +1543,36 @@ DAUGHTER_API DaughterEngine* daughter_create(const char* model_dir) {
         h_fp16[k] = __float2half(static_cast<float>(v16));
     }
 
+    // Pre-pack 9 FP16 weight matrices into native Ampere mma.sync.m16n8k16 uint4 layout (480 KB)
+    std::vector<uint4> h_mma(TOTAL_MMA_U4);
+    pack_weight_mma_16x16(h_fp16.data() + OFF_W0_MLP1,              h_mma.data() + MMA_OFF_W0_MLP1, 128,   D);
+    pack_weight_mma_16x16(h_fp16.data() + OFF_W0_MLP2,              h_mma.data() + MMA_OFF_W0_MLP2, 128,   D);
+    pack_weight_mma_16x16(h_fp16.data() + OFF_L1_M,                 h_mma.data() + MMA_OFF_L1_M,    512,   D);
+    pack_weight_mma_16x16(h_fp16.data() + OFF_L1_WVO,               h_mma.data() + MMA_OFF_L1_WVO0, 128,   D);
+    pack_weight_mma_16x16(h_fp16.data() + OFF_L1_WVO + 128 * D,     h_mma.data() + MMA_OFF_L1_WVO1, 128,   D);
+    pack_weight_mma_16x16(h_fp16.data() + OFF_W1_MLP1,              h_mma.data() + MMA_OFF_W1_MLP1, 128,   D);
+    pack_weight_mma_16x16(h_fp16.data() + OFF_W1_MLP2,              h_mma.data() + MMA_OFF_W1_MLP2, 128,   D);
+    pack_weight_mma_16x16(h_fp16.data() + OFF_OUT_W,                h_mma.data() + MMA_OFF_UNEMBED, VOCAB, D);
+    pack_weight_mma_16x16(h_fp16.data() + OFF_OUT_W + VOCAB * D,    h_mma.data() + MMA_OFF_PTR_Q,   2 * D, D);
+
     if (cudaStreamCreate(&eng->stream) != cudaSuccess) { delete eng; return nullptr; }
     cudaEventCreate(&eng->ev_start);
     cudaEventCreate(&eng->ev_stop);
 
+    size_t fp16_bytes = (TOTAL_WEIGHTS * sizeof(__half) + 15) & ~size_t(15);
+    size_t mma_bytes  = TOTAL_MMA_U4 * sizeof(uint4);
     if (cudaMalloc(&eng->d_weights_fp32, TOTAL_WEIGHTS * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&eng->d_weights_fp16, TOTAL_WEIGHTS * sizeof(__half)) != cudaSuccess ||
+        cudaMalloc(&eng->d_weights_fp16, fp16_bytes + mma_bytes) != cudaSuccess ||
         cudaMalloc(&eng->d_coop_state,   sizeof(CoopState)) != cudaSuccess) {
         daughter_destroy(eng);
         return nullptr;
     }
+    eng->d_weights_mma = reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(eng->d_weights_fp16) + fp16_bytes);
+
     cudaMemsetAsync(eng->d_coop_state, 0, sizeof(CoopState), eng->stream);
     cudaMemcpyAsync(eng->d_weights_fp32, h_fp32.data(), TOTAL_WEIGHTS * sizeof(float), cudaMemcpyHostToDevice, eng->stream);
     cudaMemcpyAsync(eng->d_weights_fp16, h_fp16.data(), TOTAL_WEIGHTS * sizeof(__half), cudaMemcpyHostToDevice, eng->stream);
+    cudaMemcpyAsync(eng->d_weights_mma,  h_mma.data(),  mma_bytes, cudaMemcpyHostToDevice, eng->stream);
 
     size_t off_h1 = (sizeof(BlockWorkspace) + 15) & ~size_t(15);
     size_t off_h2 = (off_h1 + PERIOD * D * sizeof(__half) + 15) & ~size_t(15);
@@ -1559,13 +1584,22 @@ DAUGHTER_API DaughterEngine* daughter_create(const char* model_dir) {
     eng->smem_fp16_fast = static_cast<int>(f_off_h2 + PERIOD * D * sizeof(__half));
     eng->smem_tc   = static_cast<int>((sizeof(TCWorkspace) + 15) & ~size_t(15));
 
+    size_t p_off_h1 = (sizeof(PTXB1Smem) + 15) & ~size_t(15);
+    size_t p_off_h2 = (p_off_h1 + PERIOD * PTX_H_STRIDE * sizeof(__half) + 15) & ~size_t(15);
+    eng->smem_ptx_b1 = static_cast<int>(p_off_h2 + PERIOD * PTX_H_STRIDE * sizeof(__half));
+    eng->smem_ptx_tc = static_cast<int>((sizeof(PTXTCWorkspaceCompact) + 15) & ~size_t(15));
+
     cudaFuncSetAttribute(megakernel_generate<__half, __half, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, eng->smem_fp16);
     cudaFuncSetAttribute(megakernel_generate<float,  float,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, eng->smem_fp32);
     cudaFuncSetAttribute(megakernel_generate_fp16_1024,              cudaFuncAttributeMaxDynamicSharedMemorySize, eng->smem_fp16_fast);
     cudaFuncSetAttribute(megakernel_forward<__half,  __half, true>,  cudaFuncAttributeMaxDynamicSharedMemorySize, eng->smem_fp16);
     cudaFuncSetAttribute(megakernel_forward<float,   float,  false>, cudaFuncAttributeMaxDynamicSharedMemorySize, eng->smem_fp32);
-    cudaFuncSetAttribute(tc_megakernel_generate, cudaFuncAttributeMaxDynamicSharedMemorySize, eng->smem_tc);
-    cudaFuncSetAttribute(tc_megakernel_forward,  cudaFuncAttributeMaxDynamicSharedMemorySize, eng->smem_tc);
+    cudaFuncSetAttribute(tc_megakernel_generate,                     cudaFuncAttributeMaxDynamicSharedMemorySize, eng->smem_tc);
+    cudaFuncSetAttribute(tc_megakernel_forward,                      cudaFuncAttributeMaxDynamicSharedMemorySize, eng->smem_tc);
+    cudaFuncSetAttribute(ptx_b1_megakernel_generate<false>,          cudaFuncAttributeMaxDynamicSharedMemorySize, eng->smem_ptx_b1);
+    cudaFuncSetAttribute(ptx_b1_megakernel_generate<true>,           cudaFuncAttributeMaxDynamicSharedMemorySize, eng->smem_ptx_b1);
+    cudaFuncSetAttribute(ptx_tc_megakernel_generate,                 cudaFuncAttributeMaxDynamicSharedMemorySize, eng->smem_ptx_tc);
+    cudaFuncSetAttribute(ptx_tc_megakernel_forward,                  cudaFuncAttributeMaxDynamicSharedMemorySize, eng->smem_ptx_tc);
 
     cudaDeviceGetAttribute(&eng->l2_persist_max, cudaDevAttrMaxPersistingL2CacheSize, 0);
     if (eng->l2_persist_max > 0) {
@@ -1655,7 +1689,7 @@ DAUGHTER_API int daughter_generate_batch(
 
     DaughterPrecision eff = precision;
     if (eff == DAUGHTER_AUTO) {
-        eff = (batch_size >= 320) ? DAUGHTER_FP16_TC : DAUGHTER_FP16;
+        eff = (batch_size >= 256) ? DAUGHTER_PTX_TC : DAUGHTER_PTX_B1;
     }
 
     if (eff == DAUGHTER_FP32) {
@@ -1696,6 +1730,36 @@ DAUGHTER_API int daughter_generate_batch(
             W, eng->d_prompt_ids, prompt_len, batch_size, n_gen, temperature, seed,
             eng->d_tc_H1, eng->d_tc_H2, eng->d_out_tokens
         );
+        if (out_kernel_ms) cudaEventRecord(eng->ev_stop, eng->stream);
+    } else if (eff == DAUGHTER_PTX_TC) {
+        if (!ensure_tc_kv(eng, batch_size)) return -4;
+        pin_weights_l2(eng, 1);
+        ModelWeights<__half> W{eng->d_weights_fp16};
+        MMAWeights WM{eng->d_weights_mma};
+        int grid = (batch_size + PTX_TC_M - 1) / PTX_TC_M;
+        if (out_kernel_ms) cudaEventRecord(eng->ev_start, eng->stream);
+        ptx_tc_megakernel_generate<<<grid, PTX_TC_THREADS, eng->smem_ptx_tc, eng->stream>>>(
+            W, WM, eng->d_prompt_ids, prompt_len, batch_size, n_gen, temperature, seed,
+            eng->d_tc_H1, eng->d_tc_H2, eng->d_out_tokens
+        );
+        if (out_kernel_ms) cudaEventRecord(eng->ev_stop, eng->stream);
+    } else if (eff == DAUGHTER_PTX_B1) {
+        pin_weights_l2(eng, 1);
+        ModelWeights<__half> W{eng->d_weights_fp16};
+        MMAWeights WM{eng->d_weights_mma};
+        bool needs_tc_reset = (prompt_len > 12) || (prompt_len + n_gen - 1 > PERIOD);
+        if (out_kernel_ms) cudaEventRecord(eng->ev_start, eng->stream);
+        if (needs_tc_reset) {
+            ptx_b1_megakernel_generate<true><<<batch_size, PTX_B1_THREADS, eng->smem_ptx_b1, eng->stream>>>(
+                W, WM, eng->d_prompt_ids, nullptr, nullptr, prompt_len, n_gen, temperature, seed,
+                eng->d_out_tokens
+            );
+        } else {
+            ptx_b1_megakernel_generate<false><<<batch_size, PTX_B1_THREADS, eng->smem_ptx_b1, eng->stream>>>(
+                W, WM, eng->d_prompt_ids, nullptr, nullptr, prompt_len, n_gen, temperature, seed,
+                eng->d_out_tokens
+            );
+        }
         if (out_kernel_ms) cudaEventRecord(eng->ev_stop, eng->stream);
     } else {
         pin_weights_l2(eng, 1);
@@ -1763,6 +1827,16 @@ DAUGHTER_API int daughter_generate_varprompts(
             eng->d_H2_scratch, eng->d_out_tokens
         );
         if (out_kernel_ms) cudaEventRecord(eng->ev_stop, eng->stream);
+    } else if (precision == DAUGHTER_PTX_B1 || precision == DAUGHTER_AUTO) {
+        pin_weights_l2(eng, 1);
+        ModelWeights<__half> W{eng->d_weights_fp16};
+        MMAWeights WM{eng->d_weights_mma};
+        if (out_kernel_ms) cudaEventRecord(eng->ev_start, eng->stream);
+        ptx_b1_megakernel_generate<true><<<batch_size, PTX_B1_THREADS, eng->smem_ptx_b1, eng->stream>>>(
+            W, WM, eng->d_prompt_ids, eng->d_prompt_offsets, eng->d_prompt_lens, 0, n_gen, temperature, seed,
+            eng->d_out_tokens
+        );
+        if (out_kernel_ms) cudaEventRecord(eng->ev_stop, eng->stream);
     } else {
         pin_weights_l2(eng, 1);
         ModelWeights<__half> W{eng->d_weights_fp16};
@@ -1816,6 +1890,17 @@ DAUGHTER_API int daughter_forward(
         if (out_kernel_ms) cudaEventRecord(eng->ev_start, eng->stream);
         tc_megakernel_forward<<<grid, TC_THREADS, eng->smem_tc, eng->stream>>>(
             W, eng->d_prompt_ids, batch_size, seq_len, eng->d_tc_H1, eng->d_tc_H2, eng->d_out_logprobs
+        );
+        if (out_kernel_ms) cudaEventRecord(eng->ev_stop, eng->stream);
+    } else if (precision == DAUGHTER_PTX_TC || (precision == DAUGHTER_AUTO && batch_size >= 64)) {
+        if (!ensure_tc_kv(eng, batch_size)) return -4;
+        pin_weights_l2(eng, 1);
+        ModelWeights<__half> W{eng->d_weights_fp16};
+        MMAWeights WM{eng->d_weights_mma};
+        int grid = (batch_size + PTX_TC_M - 1) / PTX_TC_M;
+        if (out_kernel_ms) cudaEventRecord(eng->ev_start, eng->stream);
+        ptx_tc_megakernel_forward<<<grid, PTX_TC_THREADS, eng->smem_ptx_tc, eng->stream>>>(
+            W, WM, eng->d_prompt_ids, batch_size, seq_len, eng->d_tc_H1, eng->d_tc_H2, eng->d_out_logprobs
         );
         if (out_kernel_ms) cudaEventRecord(eng->ev_stop, eng->stream);
     } else {
