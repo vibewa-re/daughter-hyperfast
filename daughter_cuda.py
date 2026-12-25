@@ -1,18 +1,14 @@
-"""Zero-dependency Python bindings for the Daughter CUDA Megakernel Engine."""
+"""Zero-dependency Python bindings for the Daughter Raw PTX Megakernel Engine."""
 import ctypes
 import os
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 
 _ROOT = os.path.dirname(os.path.abspath(__file__))
 _BUILD_DIR = os.path.join(_ROOT, "build")
 
-PRECISION_FP32 = 0
-PRECISION_FP16 = 1
-PRECISION_FP16_TC = 2
-PRECISION_FP16_COOP = 3
-PRECISION_AUTO = 4
-PRECISION_PTX_B1 = 5
-PRECISION_PTX_TC = 6
+PRECISION_AUTO = 0
+PRECISION_PTX_B1 = 1
+PRECISION_PTX_TC = 2
 
 
 def _load_lib():
@@ -110,7 +106,7 @@ class DaughterCUDA:
         self._lib = _load_lib()
         self._handle = self._lib.daughter_create(os.path.abspath(model_dir).encode("utf-8"))
         if not self._handle:
-            raise RuntimeError(f"Failed to load Daughter CUDA engine from {model_dir}")
+            raise RuntimeError(f"Failed to load Daughter PTX engine from {model_dir}")
         self.vocab_size = self._lib.daughter_vocab_size(self._handle)
         self.period = self._lib.daughter_period(self._handle)
         self.vocab = [
@@ -134,21 +130,13 @@ class DaughterCUDA:
         return "".join(self.vocab[i] for i in ids)
 
     def _prec_code(self, precision: str) -> int:
-        if precision == "fp32":
-            return PRECISION_FP32
-        if precision == "fp16":
-            return PRECISION_FP16
-        if precision in ("fp16_tc", "tc"):
-            return PRECISION_FP16_TC
-        if precision in ("fp16_coop", "coop"):
-            return PRECISION_FP16_COOP
         if precision == "auto":
             return PRECISION_AUTO
         if precision in ("ptx", "ptx_b1"):
             return PRECISION_PTX_B1
         if precision == "ptx_tc":
             return PRECISION_PTX_TC
-        raise ValueError(f"Unknown precision: {precision}")
+        raise ValueError(f"Unknown precision: {precision} (expected: auto, ptx_b1, ptx_tc)")
 
     def generate(
         self,
@@ -156,7 +144,7 @@ class DaughterCUDA:
         n: int = 80,
         temperature: float = 0.85,
         seed: int = 0,
-        precision: str = "fp16",
+        precision: str = "auto",
     ) -> str:
         ids = self.encode(text)
         p_arr = (ctypes.c_int * len(ids))(*ids)
@@ -186,7 +174,7 @@ class DaughterCUDA:
         n: int = 80,
         temperature: float = 0.85,
         seed: int = 0,
-        precision: str = "fp16",
+        precision: str = "auto",
         decode_text: bool = True,
     ):
         ids = self.encode(text)
@@ -216,7 +204,7 @@ class DaughterCUDA:
     def forward_ids(
         self,
         ids_batch: List[List[int]],
-        precision: str = "fp32",
+        precision: str = "ptx_tc",
     ) -> Tuple[ctypes.Array, float]:
         B = len(ids_batch)
         T = len(ids_batch[0])

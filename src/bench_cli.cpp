@@ -24,7 +24,7 @@ static double now_ms() {
 
 static void print_help(const char* prog) {
     printf(
-        "Daughter CUDA Engine CLI\n"
+        "Daughter Raw PTX Engine CLI\n"
         "\n"
         "Usage:\n"
         "  %s [options]\n"
@@ -37,7 +37,7 @@ static void print_help(const char* prog) {
         "  -t, --temp <float>      Sampling temperature; 0 = greedy argmax (default: 0.85)\n"
         "  -s, --seed <uint64>     RNG seed (default: 0)\n"
         "  -b, --batch <int>       Number of independent sequences to generate (default: 1)\n"
-        "      --precision <mode>  auto (default), ptx_b1, ptx_tc, fp16, fp16_tc, fp32, coop\n"
+        "      --precision <mode>  auto (default), ptx_b1 (or ptx), ptx_tc\n"
         "      --no-prompt         Print only newly generated characters (omit prompt prefix)\n"
         "      --stats             Print timing and throughput stats to stderr\n"
         "\n"
@@ -47,16 +47,15 @@ static void print_help(const char* prog) {
         "      --port <int>        TCP port for --api (default: 8000)\n"
         "\n"
         "Benchmark mode:\n"
-        "      --bench             Run full single-stream, batched, and forward() benchmarks\n"
+        "      --bench             Run full single-stream, batched, and forward() PTX benchmarks\n"
         "  -h, --help              Show this help message\n"
         "\n"
         "Examples:\n"
         "  %s -m ./daughter-eim1 -p \"~今夜的月\" -n 80 -t 0.85 -s 42 --stats\n"
-        "  %s -m ./daughter-eim1 -p \"~\" -b 10 -n 80 -t 0.85 -s 0\n"
-        "  %s -m ./daughter-eim1 -p \"~今夜的月\" -n 120 -t 0 --precision fp32\n"
+        "  %s -m ./daughter-eim1 -p \"~\" -b 3840 -n 80 --precision ptx_tc --stats\n"
         "  %s -m ./daughter-eim1 --api --port 8000\n"
         "  %s -m ./daughter-eim1 --bench\n",
-        prog, prog, prog, prog, prog, prog
+        prog, prog, prog, prog, prog
     );
 }
 
@@ -64,10 +63,6 @@ static bool parse_precision(const std::string& s, DaughterPrecision& out) {
     if (s == "auto") { out = DAUGHTER_AUTO; return true; }
     if (s == "ptx" || s == "ptx_b1") { out = DAUGHTER_PTX_B1; return true; }
     if (s == "ptx_tc") { out = DAUGHTER_PTX_TC; return true; }
-    if (s == "fp16") { out = DAUGHTER_FP16; return true; }
-    if (s == "fp16_tc" || s == "tc") { out = DAUGHTER_FP16_TC; return true; }
-    if (s == "fp32") { out = DAUGHTER_FP32; return true; }
-    if (s == "coop" || s == "fp16_coop") { out = DAUGHTER_FP16_COOP; return true; }
     return false;
 }
 
@@ -139,7 +134,7 @@ static void bench_fwd(
 }
 
 static int run_benchmarks(DaughterEngine* eng, double load_ms) {
-    printf("Loaded Daughter CUDA Engine in %.2f ms\n\n", load_ms);
+    printf("Loaded Daughter Raw PTX Engine in %.2f ms\n\n", load_ms);
 
     const char* prompt_utf8 = "~\xE4\xBB\x8A\xE5\xA4\x9C\xE7\x9A\x84\xE6\x9C\x88"; // ~今夜的月
     std::vector<int> prompt(64);
@@ -149,12 +144,12 @@ static int run_benchmarks(DaughterEngine* eng, double load_ms) {
     {
         std::vector<int> gen(80);
         float kms = 0.0f;
-        daughter_generate_batch(eng, prompt.data(), plen, 1, 80, 0.85f, 42, DAUGHTER_FP16, gen.data(), &kms);
+        daughter_generate_batch(eng, prompt.data(), plen, 1, 80, 0.85f, 42, DAUGHTER_PTX_B1, gen.data(), &kms);
         std::vector<int> full = prompt;
         full.insert(full.end(), gen.begin(), gen.end());
         char buf[1024];
         daughter_decode(eng, full.data(), (int)full.size(), buf, sizeof(buf));
-        printf("Sample poem (FP16, seed=42, kernel=%.3f ms):\n%s\n\n", kms, buf);
+        printf("Sample poem (PTX1, seed=42, kernel=%.3f ms):\n%s\n\n", kms, buf);
     }
 
     // Warm up GPU P0 boost clocks thoroughly before timing B=1 latency
@@ -165,42 +160,34 @@ static int run_benchmarks(DaughterEngine* eng, double load_ms) {
         }
     }
 
-    printf("=== Single-Stream Autoregressive Generation (B=1): PTX vs CUDA C++ ===\n");
+    printf("=== Single-Stream Autoregressive Generation (B=1): Raw PTX ===\n");
     for (int n : {80, 124, 500, 2000}) {
         bench_gen(eng, prompt, 1, n, DAUGHTER_PTX_B1, "PTX1", 5, 25);
-        bench_gen(eng, prompt, 1, n, DAUGHTER_FP16,   "FP16", 5, 25);
-        bench_gen(eng, prompt, 1, n, DAUGHTER_FP32,   "FP32", 3, 15);
     }
 
-    printf("\n=== Batched Autoregressive Generation (n=80): PTX1 vs FP16 ===\n");
+    printf("\n=== Small-Batch Autoregressive Generation (n=80): PTX1 ===\n");
     for (int B : {1, 8, 64, 80, 160, 320}) {
         bench_gen(eng, prompt, B, 80, DAUGHTER_PTX_B1, "PTX1", 2, 7);
-        bench_gen(eng, prompt, B, 80, DAUGHTER_FP16,   "FP16", 2, 7);
-    }
-    printf("\n=== Batched Autoregressive Generation — Tensor Core + FlashAttn (n=80): PTX vs WMMA ===\n");
-    for (int B : {64, 256, 640, 1280, 2560, 3840, 5120, 7680, 10240}) {
-        bench_gen(eng, prompt, B, 80, DAUGHTER_PTX_TC,  "PTXT", 2, 7);
-        bench_gen(eng, prompt, B, 80, DAUGHTER_FP16_TC, "TC16", 2, 7);
-    }
-    printf("\n=== Batched Autoregressive Generation (n=500, with 6x 128->64 window resets): PTX1 vs FP16 ===\n");
-    for (int B : {1, 8, 80, 320}) {
-        bench_gen(eng, prompt, B, 500, DAUGHTER_PTX_B1, "PTX1", 2, 5);
-        bench_gen(eng, prompt, B, 500, DAUGHTER_FP16,   "FP16", 2, 5);
-    }
-    printf("\n=== Batched Autoregressive Generation — Tensor Core + FlashAttn (n=500): PTX vs WMMA ===\n");
-    for (int B : {256, 1280, 2560, 3840, 5120, 7680}) {
-        bench_gen(eng, prompt, B, 500, DAUGHTER_PTX_TC,  "PTXT", 2, 5);
-        bench_gen(eng, prompt, B, 500, DAUGHTER_FP16_TC, "TC16", 2, 5);
     }
 
-    printf("\n=== Batched forward() [T=128]: PTX vs WMMA ===\n");
+    printf("\n=== Batched Autoregressive Generation — PTX Tensor Core + FlashAttn (n=80) ===\n");
+    for (int B : {64, 256, 640, 1280, 2560, 3840, 5120, 7680, 10240}) {
+        bench_gen(eng, prompt, B, 80, DAUGHTER_PTX_TC, "PTXT", 2, 7);
+    }
+
+    printf("\n=== Steady-State Autoregressive Generation (n=500, 6x 128->64 resets): PTX1 ===\n");
+    for (int B : {1, 8, 80, 320}) {
+        bench_gen(eng, prompt, B, 500, DAUGHTER_PTX_B1, "PTX1", 2, 5);
+    }
+
+    printf("\n=== Steady-State Autoregressive Generation — PTX Tensor Core + FlashAttn (n=500) ===\n");
+    for (int B : {256, 1280, 2560, 3840, 5120, 7680}) {
+        bench_gen(eng, prompt, B, 500, DAUGHTER_PTX_TC, "PTXT", 2, 5);
+    }
+
+    printf("\n=== Batched forward() [T=128]: PTX Tensor Core ===\n");
     for (int B : {1, 8, 64, 256, 1024}) {
-        bench_fwd(eng, B, 128, DAUGHTER_FP32, "FP32", 2, 7);
-        bench_fwd(eng, B, 128, DAUGHTER_FP16, "FP16", 2, 7);
-        if (B >= 64) {
-            bench_fwd(eng, B, 128, DAUGHTER_PTX_TC,  "PTXT", 2, 7);
-            bench_fwd(eng, B, 128, DAUGHTER_FP16_TC, "TC16", 2, 7);
-        }
+        bench_fwd(eng, B, 128, DAUGHTER_PTX_TC, "PTXT", 2, 7);
     }
     return 0;
 }
@@ -278,7 +265,7 @@ int main(int argc, char** argv) {
         } else if (a == "--precision") {
             std::string ps = need_val(a.c_str());
             if (!parse_precision(ps, precision)) {
-                fprintf(stderr, "Unknown precision '%s' (expected: auto, ptx_b1, ptx_tc, fp16, fp16_tc, fp32, coop)\n", ps.c_str());
+                fprintf(stderr, "Unknown precision '%s' (expected: auto, ptx_b1, ptx_tc)\n", ps.c_str());
                 return 2;
             }
         } else if (a == "--no-prompt") {
@@ -294,7 +281,6 @@ int main(int argc, char** argv) {
         } else if (a == "--port") {
             api_port = std::atoi(need_val(a.c_str()).c_str());
         } else if (!a.empty() && a[0] != '-') {
-            // Positional model_dir shorthand (backwards compatible)
             model_dir = a;
         } else {
             fprintf(stderr, "Unknown option: %s (try --help)\n", a.c_str());
@@ -311,7 +297,6 @@ int main(int argc, char** argv) {
         std::ostringstream ss;
         ss << pf.rdbuf();
         prompt_utf8 = ss.str();
-        // Strip UTF-8 BOM if present
         if (prompt_utf8.size() >= 3 &&
             static_cast<unsigned char>(prompt_utf8[0]) == 0xEF &&
             static_cast<unsigned char>(prompt_utf8[1]) == 0xBB &&
@@ -424,7 +409,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Decode and print outputs
     std::vector<char> decode_buf(static_cast<size_t>(n_gen) * 4 + 16);
     for (int b = 0; b < batch_size; ++b) {
         if (batch_size > 1) printf("--- [%d] ---\n", b);

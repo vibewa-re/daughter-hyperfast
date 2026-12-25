@@ -1,26 +1,26 @@
-# Daughter CUDA / PTX Engine (`ptx-engine` branch)
+# Daughter Raw PTX Engine (`ptx-engine` branch)
 
-A fused CUDA & raw Ampere inline-PTX megakernel inference engine for **Daughter (EIM1)**—the small Chinese character-level poetry transformer (`Sauers/daughter-eim1`).
+A raw Ampere inline-PTX megakernel inference engine for **Daughter (EIM1)**—the small Chinese character-level poetry transformer (`Sauers/daughter-eim1`).
 
-The entire autoregressive decode loop (embedding lookup, both transformer layers, KV cache updates, exact `128 → 64` sliding-window resets, pointer/copy scatter-add, and temperature sampling) executes inside **a single GPU kernel launch** with zero per-token host↔GPU synchronization and zero Python or PyTorch runtime dependencies.
+The entire autoregressive decode loop (embedding lookup, both transformer layers, KV cache updates, exact `128 → 64` sliding-window resets, pointer/copy scatter-add, and temperature sampling) executes inside **a single GPU kernel launch** using hand-written Ampere inline PTX (`mma.sync.aligned.m16n8k16`, `ldmatrix.x4`, `ld.global.nc.v4`, `ld.global.cs.v4`, `fma.rn.f16x2`, SFU `ex2`/`lg2`/`rcp`/`rsqrt`), with zero per-token host↔GPU synchronization and zero Python or PyTorch runtime dependencies.
+
+*(For the CUDA C++ runtime engine, see the `cuda` branch; for the pure-CPU AVX2+ASM engine, see the `avx2-engine` branch.)*
 
 ## Benchmarks (NVIDIA GeForce RTX 3080 Ti)
 
-### PTX Engine (`ptx-engine`) vs CUDA C++ Engine (`master`) vs Shipped `daughter.py`
-
-| Workload | Shipped `daughter.py` (CPU `fp64`) | CUDA C++ (`master`: `FP16`/`TC16`) | **Raw PTX (`ptx-engine`: `PTX1`/`PTXT`)** | PTX Gain vs CUDA C++ | Speedup vs Shipped |
-|---|---:|---:|---:|---:|---:|
-| Single-stream `B=1, n=80` | `416 tok/s` | **`63,776 tok/s`** (`15.7 µs/tok`) | `60,892 tok/s` (`16.4 µs/tok`) | ~parity (`-4%`) | **146×** |
-| Single-stream `B=1, n=500` *(6 resets)* | `296 tok/s` | `42,064–43,981 tok/s` | **`49,699–51,857 tok/s`** (`19.3–20.1 µs/tok`) | **+18% to +23%** | **175×** |
-| Single-stream `B=1, n=2000` *(31 resets)* | ~`295 tok/s` | `38,769–40,290 tok/s` | **`49,146–50,419 tok/s`** (`19.8–20.3 µs/tok`) | **+25% to +30%** | **171×** |
-| Small batch `B=80, n=500` *(6 resets)* | — | `2.60M–2.82M tok/s` | **`3.20M–3.44M tok/s`** | **+18% to +23%** | **~11,600×** |
-| Batched TC `B=256, n=80` | — | `3.18M–3.34M tok/s` | **`4.24M–4.55M tok/s`** | **+33% to +45%** | **~10,900×** |
-| Batched TC `B=1280, n=80` | — | `14.13M–15.10M tok/s` | **`19.46M–20.48M tok/s`** | **+35% to +36%** | **~49,200×** |
-| Batched TC `B=3840, n=80` *(3 blk/SM wave)* | — | `16.66M–16.91M tok/s` | **`24.34M–24.80M tok/s`** (`12.4 ms`) | **+45% to +48%** | **~59,600×** |
-| Batched TC `B=7680, n=80` *(2× 3 blk/SM)* | — | `18.13M–18.34M tok/s` | **`24.51M–24.77M tok/s`** (`24.8 ms`) | **+35%** | **~59,500×** |
-| Steady-state TC `B=3840, n=500` | — | `8.91M–9.12M tok/s` | **`12.05M–12.33M tok/s`** (`155.7 ms`) | **+35%** | **~41,600×** |
-| Steady-state TC `B=7680, n=500` | — | `9.57M–9.77M tok/s` | **`12.04M–12.29M tok/s`** (`312.5 ms`) | **+26% to +27%** | **~41,500×** |
-| `forward(B=1024, T=128)` | `~336 seq/s` (`B=64`) | `82,324–85,078 seq/s` | **`103,645–107,841 seq/s`** (`13.80M pos/s`) | **+22% to +27%** | **~321×** |
+| Workload | Shipped `daughter.py` (CPU `fp64`) | **Raw PTX (`PTX1`/`PTXT`)** | Speedup vs Shipped |
+|---|---:|---:|---:|
+| Single-stream `B=1, n=80` | `416 tok/s` | **`60,892 tok/s`** (`16.4 µs/tok`) | **146×** |
+| Single-stream `B=1, n=500` *(6 resets)* | `296 tok/s` | **`49,699–51,857 tok/s`** (`19.3–20.1 µs/tok`) | **175×** |
+| Single-stream `B=1, n=2000` *(31 resets)* | ~`295 tok/s` | **`49,146–50,419 tok/s`** (`19.8–20.3 µs/tok`) | **171×** |
+| Small batch `B=80, n=500` *(6 resets)* | — | **`3.20M–3.44M tok/s`** | **~11,600×** |
+| Batched TC `B=256, n=80` | — | **`4.24M–4.55M tok/s`** | **~10,900×** |
+| Batched TC `B=1280, n=80` | — | **`19.46M–20.48M tok/s`** | **~49,200×** |
+| Batched TC `B=3840, n=80` *(3 blk/SM wave)* | — | **`24.34M–24.80M tok/s`** (`12.4 ms`) | **~59,600×** |
+| Batched TC `B=7680, n=80` *(2× 3 blk/SM)* | — | **`24.51M–24.77M tok/s`** (`24.8 ms`) | **~59,500×** |
+| Steady-state TC `B=3840, n=500` | — | **`12.05M–12.33M tok/s`** (`155.7 ms`) | **~41,600×** |
+| Steady-state TC `B=7680, n=500` | — | **`12.04M–12.29M tok/s`** (`312.5 ms`) | **~41,500×** |
+| `forward(B=1024, T=128)` | `~336 seq/s` (`B=64`) | **`103,645–107,841 seq/s`** (`13.80M pos/s`) | **~321×** |
 
 ---
 
@@ -28,8 +28,8 @@ The entire autoregressive decode loop (embedding lookup, both transformer layers
 
 - **GPU:** NVIDIA **Ampere (`sm_80` / `sm_86`) or newer** GPU (`mma.sync.aligned.m16n8k16` + `ldmatrix.x4` + ≥ 96 KB opt-in shared memory):
   - **Fully supported:** Ampere (**RTX 30-series**, A100, A10/A40, Orin), Ada Lovelace (**RTX 40-series**, L4/L40), Hopper (**H100/H200**), Blackwell (**RTX 50-series**, B100/B200).
-  - **Not supported for PTX kernels:** Turing (`sm_75`), Volta (`sm_70`), Pascal (`sm_61`), and non-NVIDIA GPUs (Turing lacks `m16n8k16` FP16 MMA; use the `master` branch for WMMA `fp16_tc` on Turing).
-- **VRAM:** ~6.7 MB for weights (`2.06 MB` FP16 + `0.48 MB` pre-packed MMA weights L2-pinned together in a single `2.53 MB` window, plus `4.13 MB` exact FP32); `0 B` KV VRAM in `ptx_b1`/`fp16` mode (shared memory); `64 KB × batch_size` in `ptx_tc`/`fp16_tc` mode (~240 MB at `B=3840`).
+  - **Not supported:** Turing (`sm_75`), Volta (`sm_70`), Pascal (`sm_61`), and non-NVIDIA GPUs (use the `cuda` branch for WMMA / CUDA C++ or `avx2-engine` for CPU).
+- **VRAM:** `2.53 MB` for weights (`2.06 MB` FP16 + `0.48 MB` pre-packed MMA weights L2-pinned together in one contiguous window); `0 B` KV VRAM in `ptx_b1` mode (shared memory); `64 KB × batch_size` in `ptx_tc` mode (~240 MB at `B=3840`).
 - **Driver:** An NVIDIA GPU driver supporting the CUDA toolkit version used to build the binary (e.g., CUDA 13.x driver for CUDA 13 builds, CUDA 12.x driver for CUDA 12 builds). No PyTorch or Python runtime is needed to run the compiled binary.
 
 ---
@@ -81,9 +81,9 @@ Prebuilt releases include two files that should stay in the same directory:
 ./daughter -m ./daughter-eim1 -p "~今夜的月" -b 10 -n 80 -t 0.85 -s 0 --stats
 ```
 
-**Greedy (deterministic) decoding with exact FP32 weights (`~3.5e-6` vs `float64`):**
+**Greedy (deterministic) decoding:**
 ```bash
-./daughter -m ./daughter-eim1 -p "~今夜的月" -n 200 -t 0 --precision fp32
+./daughter -m ./daughter-eim1 -p "~今夜的月" -n 200 -t 0
 ```
 
 **Read a UTF-8 prompt from a file (helpful if your terminal has input encoding quirks):**
@@ -112,7 +112,7 @@ Prebuilt releases include two files that should stay in the same directory:
 | `-t, --temp <float>` | `0.85` | Sampling temperature (`0` = greedy argmax) |
 | `-s, --seed <uint64>` | `0` | Base RNG seed (sequence `i` uses `seed` mixed with `i + 1`) |
 | `-b, --batch <int>` | `1` | Number of independent sequences to generate in parallel |
-| `--precision <mode>` | `auto` | Kernel selection: `auto` (`ptx_b1` for `B < 256`, `ptx_tc` for `B ≥ 256`), `ptx_b1` (`ptx`), `ptx_tc`, `fp16`, `fp16_tc`, `fp32`, or `coop` |
+| `--precision <mode>` | `auto` | Kernel selection: `auto` (`ptx_b1` for `B < 256`, `ptx_tc` for `B ≥ 256`), `ptx_b1` (`ptx`), or `ptx_tc` |
 | `--no-prompt` | off | Print only generated characters (omit prompt prefix) |
 | `--stats` | off | Print model load time, kernel time, wall time, and `tok/s` to `stderr` |
 | `--api` | off | Start zero-dependency OpenAI v1 HTTP API server (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`) |
@@ -217,9 +217,9 @@ print(eng.generate("~今夜的月", n=80, temperature=0.85, seed=0, precision="a
 # Batched generation (auto-switches to raw PTX Tensor Core megakernel for B >= 256)
 poems = eng.generate_batch("~今夜的月", batch_size=3840, n=80, temperature=0.85, seed=0, precision="auto")
 
-# Exact next-character log-probabilities [B, T, 384] matching daughter.py
+# Next-character log-probabilities [B, T, 384] matching daughter.py
 ids = eng.encode("~今夜的月")
-logprobs, kernel_ms = eng.forward_ids([ids], precision="fp32")
+logprobs, kernel_ms = eng.forward_ids([ids], precision="ptx_tc")
 ```
 
 ### C / C++ API
@@ -250,9 +250,8 @@ python verify_and_bench.py
 ```
 
 Expected results:
-- `fp32` `forward()` max abs log-prob error vs `float64`: `≤ 3.5e-6`
-- `fp16` / `fp16_tc` / `ptx_tc` `forward()` max KL divergence vs `float64`: `≤ 5e-7`
-- Greedy generation: **100% character-for-character exact** across `n=80`, `n=260` (3 sliding-window resets), and prompts `> 128` characters across all kernels (`fp32`, `fp16`, `fp16_tc`, `ptx_b1`, `ptx_tc`).
+- `ptx_tc` `forward()` max KL divergence vs `float64`: `≤ 5e-7`
+- Greedy generation: **100% character-for-character exact** across `n=80`, `n=260` (3 sliding-window resets), and prompts `> 128` characters for both `ptx_b1` and `ptx_tc`.
 
 ---
 
@@ -260,9 +259,7 @@ Expected results:
 
 - **Exact algebraic absorption:** Precomputes Layer 0's `384×384` shifted/unshifted score tables and `384×128` fused $W_o W_v$ value tables in `float64` (eliminating 100% of Layer 0 attention matmuls and Layer 0 KV storage), and absorbs Layer 1 & pointer $W_k^T W_q/\sqrt{128}$ and $W_o W_v$ so only the 128-dim pre-attention latents $H_1, H_2$ are cached (**9.2× KV cache reduction**: `589 KB → 64 KB/seq`).
 - **Contiguous L2 persisting cache:** Packs FP16 weights (`2.06 MB`) + native `mma.sync.m16n8k16` pre-packed `uint4` weight tiles (`0.48 MB`) into one contiguous `2.53 MB` buffer pinned via `cudaStreamAttributeAccessPolicyWindow` on Ampere+.
-- **Raw Ampere Inline-PTX Kernels (`ptx-engine`):**
+- **Raw Ampere Inline-PTX Kernels:**
   - `src/ptx_primitives.cuh`: Raw PTX wrappers for `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`, `ldmatrix.sync.aligned.m8n8.x4.shared.b16`, non-volatile `ld.global.nc.v4.u32`, `__ldcs` streaming loads (`ld.global.cs.v4.u32`), `mul.rn.f16x2` / `fma.rn.f16x2`, `cvt.rn.f16x2.f32`, 1-cycle SFU `ex2.approx.ftz.f32` / `lg2.approx.ftz.f32` / `rcp.approx.ftz.f32` / `rsqrt.approx.ftz.f32`, `shfl.sync.bfly.b32`, and host-side `pack_weight_mma_16x16`.
-  - `src/ptx_tc_megakernel.cuh` (`ptx_tc`): Direct `mma.sync.m16n8k16` + `ldmatrix.x4` GEMMs with zero `wmma_out` staging buffer, compact `32,960 B` shared memory enabling **3 resident blocks/SM** (240 concurrent blocks across 80 SMs vs 160 in WMMA), register-cached pointer queries/scores (zero stack frame in `forward()`), and 4-way pipelined streaming-load Online Flash-Attention.
+  - `src/ptx_tc_megakernel.cuh` (`ptx_tc`): Direct `mma.sync.m16n8k16` + `ldmatrix.x4` GEMMs with zero `wmma_out` staging buffer, compact `32,960 B` shared memory enabling **3 resident blocks/SM** (240 concurrent blocks across 80 SMs), register-cached pointer queries/scores (zero stack frame in `forward()`), and 4-way pipelined streaming-load Online Flash-Attention.
   - `src/ptx_b1_megakernel.cuh` (`ptx_b1`): 1024-thread bank-conflict-free padded smem (`H1[128][136]`, `H2[128][136]`, `partial[2][16][132]`), all-1024-thread warp-pair `shfl_xor(16)` reductions, compile-time `WITH_TC_RESET` specialization (`0 B` stack/spills on short sequences), and a single-pass 32-warp Tensor-Core `mma.sync.m16n8k16` `128 → 64` window reset (~5× faster reset: `230k` vs `1.12M` cycles).
-- **CUDA C++ Reference Kernels (retained for head-to-head benchmarking & fallback):**
-  - `src/fp16_1024_kernel.cuh` (`fp16`), `src/tc_megakernel.cuh` (`fp16_tc`), `src/daughter_engine.cu` (`fp32` + pure-C++ `safetensors`/`config.json` loader + C API), `src/coop_b1_kernel.cuh` (`coop`).
