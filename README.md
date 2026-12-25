@@ -1,42 +1,59 @@
-# Daughter CUDA / PTX Engine (`ptx-engine` branch)
+# Daughter Engine — AVX2+FMA3+F16C CPU & CUDA/PTX GPU (`avx2-engine` branch)
 
-A fused CUDA & raw Ampere inline-PTX megakernel inference engine for **Daughter (EIM1)**—the small Chinese character-level poetry transformer (`Sauers/daughter-eim1`).
+Hyperfast, zero-Python / zero-PyTorch native inference engines for **Daughter (EIM1)**—the Chinese character-level poetry transformer (`Sauers/daughter-eim1`):
 
-The entire autoregressive decode loop (embedding lookup, both transformer layers, KV cache updates, exact `128 → 64` sliding-window resets, pointer/copy scatter-add, and temperature sampling) executes inside **a single GPU kernel launch** with zero per-token host↔GPU synchronization and zero Python or PyTorch runtime dependencies.
+- **Pure-CPU AVX2 + FMA3 + F16C + Raw x86-64 ASM Engine (`daughter_cpu`):** Zero GPU / zero CUDA toolkit required. Runs on any x86-64 CPU with AVX2 + FMA3 + F16C (AMD Zen/Zen 2/Zen 3/Zen 4/Zen 5, Intel Haswell/Skylake/Alder Lake/Raptor Lake+). Features **hand-written zero-spill x86-64 6×16 GEMM assembly** (`ml64` on Windows, GAS on Linux), L2-resident prescaled FP16 weights (`480 KB` active matmul weights fit inside a single Zen 3 core's `512 KB` L2 cache), log-merged pointer-copy softmax, and a lock-free sense-reversing spin-barrier for multi-core single-stream (`B=1`) decoding.
+- **Fused CUDA & Raw Ampere Inline-PTX Megakernel Engine (`daughter`):** Retains the full `ptx-engine` GPU backend (NVIDIA Ampere `sm_80`/`sm_86`+) for massive GPU batching (`24.8M tok/s` on RTX 3080 Ti).
 
-## Benchmarks (NVIDIA GeForce RTX 3080 Ti)
+---
 
-### PTX Engine (`ptx-engine`) vs CUDA C++ Engine (`master`) vs Shipped `daughter.py`
+## Benchmarks (AMD Ryzen 5 5600X CPU + NVIDIA RTX 3080 Ti GPU)
 
-| Workload | Shipped `daughter.py` (CPU `fp64`) | CUDA C++ (`master`: `FP16`/`TC16`) | **Raw PTX (`ptx-engine`: `PTX1`/`PTXT`)** | PTX Gain vs CUDA C++ | Speedup vs Shipped |
-|---|---:|---:|---:|---:|---:|
-| Single-stream `B=1, n=80` | `416 tok/s` | **`63,776 tok/s`** (`15.7 µs/tok`) | `60,892 tok/s` (`16.4 µs/tok`) | ~parity (`-4%`) | **146×** |
-| Single-stream `B=1, n=500` *(6 resets)* | `296 tok/s` | `42,064–43,981 tok/s` | **`49,699–51,857 tok/s`** (`19.3–20.1 µs/tok`) | **+18% to +23%** | **175×** |
-| Single-stream `B=1, n=2000` *(31 resets)* | ~`295 tok/s` | `38,769–40,290 tok/s` | **`49,146–50,419 tok/s`** (`19.8–20.3 µs/tok`) | **+25% to +30%** | **171×** |
-| Small batch `B=80, n=500` *(6 resets)* | — | `2.60M–2.82M tok/s` | **`3.20M–3.44M tok/s`** | **+18% to +23%** | **~11,600×** |
-| Batched TC `B=256, n=80` | — | `3.18M–3.34M tok/s` | **`4.24M–4.55M tok/s`** | **+33% to +45%** | **~10,900×** |
-| Batched TC `B=1280, n=80` | — | `14.13M–15.10M tok/s` | **`19.46M–20.48M tok/s`** | **+35% to +36%** | **~49,200×** |
-| Batched TC `B=3840, n=80` *(3 blk/SM wave)* | — | `16.66M–16.91M tok/s` | **`24.34M–24.80M tok/s`** (`12.4 ms`) | **+45% to +48%** | **~59,600×** |
-| Batched TC `B=7680, n=80` *(2× 3 blk/SM)* | — | `18.13M–18.34M tok/s` | **`24.51M–24.77M tok/s`** (`24.8 ms`) | **+35%** | **~59,500×** |
-| Steady-state TC `B=3840, n=500` | — | `8.91M–9.12M tok/s` | **`12.05M–12.33M tok/s`** (`155.7 ms`) | **+35%** | **~41,600×** |
-| Steady-state TC `B=7680, n=500` | — | `9.57M–9.77M tok/s` | **`12.04M–12.29M tok/s`** (`312.5 ms`) | **+26% to +27%** | **~41,500×** |
-| `forward(B=1024, T=128)` | `~336 seq/s` (`B=64`) | `82,324–85,078 seq/s` | **`103,645–107,841 seq/s`** (`13.80M pos/s`) | **+22% to +27%** | **~321×** |
+### 1. Pure-CPU AVX2+FMA3+F16C Engine (`Ryzen 5 5600X`, 6 cores / 12 threads, ZERO GPU)
+
+| Workload | Shipped `daughter.py` (CPU `fp64`) | **AVX2+F16C + ASM (`FP16`)** | **AVX2+ASM (`FP32`)** | Speedup vs Shipped CPU |
+|---|---:|---:|---:|---:|
+| Single-stream `B=1, n=80` *(6T spin-barrier)* | `416 tok/s` (`192.1 ms`) | **`129,702 tok/s`** (`0.617 ms`, `7.71 µs/tok`) | `113,475 tok/s` (`0.705 ms`) | **312×** *(2× faster than 3080 Ti `B=1`!)* |
+| Single-stream `B=1, n=80` *(1T single-core)* | `416 tok/s` (`192.1 ms`) | **`71,910–83,516 tok/s`** (`0.96–1.11 ms`) | `61,190 tok/s` (`1.307 ms`) | **173×–201×** |
+| Single-stream `B=1, n=124` *(6T)* | `336 tok/s` (`369.2 ms`) | **`109,145 tok/s`** (`1.136 ms`, `9.16 µs/tok`) | `110,704 tok/s` (`1.120 ms`) | **325×** |
+| Single-stream `B=1, n=500` *(6T, 6 resets)* | `296 tok/s` (`1,691 ms`) | **`91,984 tok/s`** (`5.436 ms`, `10.87 µs/tok`) | `85,009 tok/s` (`5.882 ms`) | **311×** *(1.8× faster than 3080 Ti `B=1`!)* |
+| Single-stream `B=1, n=2000` *(6T, 30 resets)* | ~`295 tok/s` (`~6,780 ms`) | **`89,313 tok/s`** (`22.39 ms`, `11.20 µs/tok`) | `82,009 tok/s` (`24.39 ms`) | **303×** *(1.77× faster than 3080 Ti `B=1`!)* |
+| Batched `B=72, n=80` *(12T lockstep ASM)* | — | **`671,250 tok/s`** (`8.58 ms`) | `648,495 tok/s` (`8.88 ms`) | **1,612×** |
+| Batched `B=432, n=80` *(12T lockstep ASM)* | — | **`759,864 tok/s`** (`45.48 ms`) | `730,377 tok/s` (`47.32 ms`) | **1,825×** |
+| Steady-state `B=72, n=500` *(12T, 6 resets)* | — | **`426,338 tok/s`** (`84.44 ms`) | `395,758 tok/s` (`90.97 ms`) | **1,442×** |
+| `forward(B=64, T=128)` *(12T)* | `336 seq/s` (`190.5 ms`) | **`5,076 seq/s`** (`12.61 ms`, `649.7k pos/s`) | `4,940 seq/s` (`12.96 ms`) | **15.1×** |
+
+> **Why is `B=1` faster on a Ryzen 5 5600X CPU (`129.7k tok/s` / `92.0k tok/s` sustained) than on an RTX 3080 Ti (`60.9k–63.8k tok/s` / `50.4k tok/s` sustained)?**
+> At `B=1`, Daughter has only `480 KB` of active FP16 matmul weights (`1920 × 128 × 2 B`). On Zen 3 at 4.65 GHz, splitting rows across 6 physical cores puts only **`80 KB/core`** inside each core's private 12-cycle `512 KB` L2 cache with zero PCIe/WDDM launch overhead and ~200 ns single-CCX spin-barriers—outpacing single-block GPU execution. Once batched (`B ≥ 64`), the GPU's 80 SMs and Tensor Cores pull far ahead (`24.8M tok/s` vs `760k tok/s`).
+
+### 2. Full Comparison: Shipped CPU vs AVX2+ASM CPU vs CUDA C++ vs Raw PTX GPU
+
+| Workload | Shipped `daughter.py` (CPU `fp64`) | **AVX2+ASM CPU (`5600X`)** | CUDA C++ GPU (`3080 Ti`) | Raw PTX GPU (`3080 Ti`) |
+|---|---:|---:|---:|---:|
+| Single-stream `B=1, n=80` | `416 tok/s` | **`129,702 tok/s`** | `63,776 tok/s` | `60,892 tok/s` |
+| Single-stream `B=1, n=500` *(6 resets)* | `296 tok/s` | **`91,984 tok/s`** | `42.1k–44.0k tok/s` | `49.7k–51.9k tok/s` |
+| Single-stream `B=1, n=2000` *(30+ resets)* | ~`295 tok/s` | **`89,313 tok/s`** | `38.8k–40.3k tok/s` | `49.1k–50.4k tok/s` |
+| Peak Batched `n=80` | — | `759,864 tok/s` (`B=432`) | `18.34M tok/s` (`B=7680`) | **`24.80M tok/s`** (`B=3840`) |
+| Steady-state Batched `n=500` | — | `426,338 tok/s` (`B=72`) | `9.77M tok/s` (`B=7680`) | **`12.33M tok/s`** (`B=3840`) |
+| `forward(T=128)` | `336 seq/s` (`B=64`) | `5,076 seq/s` (`B=64`) | `85,078 seq/s` (`B=1024`) | **`107,841 seq/s`** (`B=1024`) |
 
 ---
 
 ## Hardware & Software Requirements
 
-- **GPU:** NVIDIA **Ampere (`sm_80` / `sm_86`) or newer** GPU (`mma.sync.aligned.m16n8k16` + `ldmatrix.x4` + ≥ 96 KB opt-in shared memory):
-  - **Fully supported:** Ampere (**RTX 30-series**, A100, A10/A40, Orin), Ada Lovelace (**RTX 40-series**, L4/L40), Hopper (**H100/H200**), Blackwell (**RTX 50-series**, B100/B200).
-  - **Not supported for PTX kernels:** Turing (`sm_75`), Volta (`sm_70`), Pascal (`sm_61`), and non-NVIDIA GPUs (Turing lacks `m16n8k16` FP16 MMA; use the `master` branch for WMMA `fp16_tc` on Turing).
-- **VRAM:** ~6.7 MB for weights (`2.06 MB` FP16 + `0.48 MB` pre-packed MMA weights L2-pinned together in a single `2.53 MB` window, plus `4.13 MB` exact FP32); `0 B` KV VRAM in `ptx_b1`/`fp16` mode (shared memory); `64 KB × batch_size` in `ptx_tc`/`fp16_tc` mode (~240 MB at `B=3840`).
-- **Driver:** An NVIDIA GPU driver supporting the CUDA toolkit version used to build the binary (e.g., CUDA 13.x driver for CUDA 13 builds, CUDA 12.x driver for CUDA 12 builds). No PyTorch or Python runtime is needed to run the compiled binary.
+### Pure-CPU AVX2 Engine (`daughter_cpu`)
+- **CPU:** Any x86-64 CPU with **AVX2 + FMA3 + F16C** (2013+ Intel Haswell and newer; all AMD Zen / Ryzen / EPYC CPUs including Ryzen 5 5600X). No AVX-512 required.
+- **GPU / CUDA:** **None required.** Zero GPU driver, zero CUDA toolkit, zero Python/PyTorch runtime dependencies.
+- **RAM:** ~15 MB for weights + thread scratchpads (~6 MB weights total across shared FP32 lookup tables + FP32/FP16 row-major & N16-packed slabs).
+
+### CUDA / PTX GPU Engine (`daughter`, optional)
+- **GPU:** NVIDIA **Ampere (`sm_80` / `sm_86`) or newer** (RTX 30/40/50-series, A100/H100/B200) for raw PTX kernels (`mma.sync.aligned.m16n8k16` + `ldmatrix.x4`).
 
 ---
 
 ## 1. Download the Model Weights
 
-The engine loads `config.json` and `model.safetensors` directly from the `Sauers/daughter-eim1` folder (no conversion step needed):
+Both engines load `config.json` and `model.safetensors` directly from the `Sauers/daughter-eim1` folder (no conversion step needed):
 
 ```bash
 git lfs install
@@ -52,56 +69,86 @@ python -c "from huggingface_hub import snapshot_download; snapshot_download('Sau
 
 ---
 
-## 2. Generating Outputs with the Compiled Binary
+## 2. Building the Pure-CPU AVX2 Engine from Source (No CUDA Needed)
 
-Prebuilt releases include two files that should stay in the same directory:
+### Windows (`build_cpu.ps1`)
 
-- **Linux:** `daughter` and `libdaughter_engine.so` *(the executable embeds `$ORIGIN` rpath, so it finds `libdaughter_engine.so` automatically in the same folder)*
-- **Windows:** `daughter.exe`, `daughter_engine.dll`, and `cudart64_*.dll`
+**Prerequisites:** Visual Studio 2022/2026 C++ Build Tools (`cl.exe` + `ml64.exe`, both included in Desktop development with C++).
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build_cpu.ps1
+```
+
+If `vcvars64.bat` lives in a custom path, pass `-VcvarsPath "C:\...\vcvars64.bat"`.
+Outputs: `build\daughter_cpu.dll`, `build\daughter_cpu.lib`, and `build\daughter_cpu.exe`.
+
+### Linux (`build_cpu.sh`)
+
+**Prerequisites:** `g++` or `clang++` with C++17 and GNU assembler support (standard on every Linux distro).
+
+```bash
+chmod +x build_cpu.sh
+
+# Portable AVX2 + FMA3 + F16C + BMI2 binary (runs on Haswell+ / Zen+)
+./build_cpu.sh
+
+# Or tune for the exact local CPU microarchitecture (-march=native)
+NATIVE=1 ./build_cpu.sh
+```
+
+Outputs: `build/libdaughter_cpu.so` and `build/daughter_cpu` (embeds `$ORIGIN` rpath so both files work from any directory).
+
+**Manual Linux build commands:**
+```bash
+mkdir -p build
+g++ -O3 -mavx2 -mfma -mf16c -mbmi2 -funroll-loops -std=c++17 -fPIC -shared -pthread \
+  -DDAUGHTER_HAS_ASM_GEMM=1 -Isrc src/daughter_cpu.cpp src/avx2_gemm_sysv.S \
+  -o build/libdaughter_cpu.so
+g++ -O3 -mavx2 -mfma -mf16c -mbmi2 -std=c++17 -pthread \
+  -Isrc src/cpu_cli.cpp -Lbuild -ldaughter_cpu -Wl,-rpath,'$ORIGIN' \
+  -o build/daughter_cpu
+```
+
+---
+
+## 3. Generating Outputs with `daughter_cpu`
 
 ### Basic Generation
-
-**Linux:**
-```bash
-./daughter -m ./daughter-eim1 -p "~今夜的月" -n 80 -t 0.85 -s 42 --stats
-```
 
 **Windows (PowerShell):**
 ```powershell
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-.\daughter.exe -m .\daughter-eim1 -p "~今夜的月" -n 80 -t 0.85 -s 42 --stats
+.\build\daughter_cpu.exe -m .\daughter-eim1 -p "~今夜的月" -n 80 -t 0.85 -s 42 --stats
 ```
 
-> **Note:** In Daughter's training format, `~` marks the start of a poem. Setting `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8` in Windows PowerShell ensures Chinese characters render cleanly in the terminal.
+**Linux:**
+```bash
+./build/daughter_cpu -m ./daughter-eim1 -p "~今夜的月" -n 80 -t 0.85 -s 42 --stats
+```
 
 ### Common Usage Examples
 
-**Generate 10 poems in parallel (different deterministic seeds `seed + i`):**
+**Generate 72 poems in parallel across all CPU threads (~670k–760k tok/s on 5600X):**
 ```bash
-./daughter -m ./daughter-eim1 -p "~今夜的月" -b 10 -n 80 -t 0.85 -s 0 --stats
+./build/daughter_cpu -m ./daughter-eim1 -p "~今夜的月" -b 72 -n 80 -t 0.85 -s 0 --stats > poems.txt
 ```
 
-**Greedy (deterministic) decoding with exact FP32 weights (`~3.5e-6` vs `float64`):**
+**Single-core low-power mode (`--threads 1`, still ~75k–83k tok/s on 1 Zen 3 core):**
 ```bash
-./daughter -m ./daughter-eim1 -p "~今夜的月" -n 200 -t 0 --precision fp32
+./build/daughter_cpu -m ./daughter-eim1 -p "~今夜的月" -n 80 -t 0.85 -s 42 --threads 1 --stats
 ```
 
-**Read a UTF-8 prompt from a file (helpful if your terminal has input encoding quirks):**
+**Exact FP32 greedy decoding (`max_abs = 3.56e-6` vs `float64`):**
 ```bash
-./daughter -m ./daughter-eim1 --prompt-file prompt.txt -n 120 --no-prompt
+./build/daughter_cpu -m ./daughter-eim1 -p "~今夜的月" -n 200 -t 0 --precision fp32
 ```
 
-**Massive batch generation on raw PTX Tensor Cores (e.g., 3,840 poems at once — exact 3 blocks/SM wave on RTX 3080 Ti):**
+**Run the full CPU benchmark suite:**
 ```bash
-./daughter -m ./daughter-eim1 -p "~" -b 3840 -n 80 -t 0.85 -s 1 --precision ptx_tc --stats > poems.txt
+./build/daughter_cpu -m ./daughter-eim1 --bench
 ```
 
-**Run the full benchmark suite:**
-```bash
-./daughter -m ./daughter-eim1 --bench
-```
-
-### CLI Options Reference
+### `daughter_cpu` CLI Options Reference
 
 | Flag | Default | Description |
 |---|---|---|
@@ -110,142 +157,92 @@ Prebuilt releases include two files that should stay in the same directory:
 | `--prompt-file <file>` | — | Read UTF-8 prompt from a file (overrides `-p`) |
 | `-n, --tokens <int>` | `80` | Number of characters to generate per sequence |
 | `-t, --temp <float>` | `0.85` | Sampling temperature (`0` = greedy argmax) |
-| `-s, --seed <uint64>` | `0` | Base RNG seed (sequence `i` uses `seed` mixed with `i + 1`) |
-| `-b, --batch <int>` | `1` | Number of independent sequences to generate in parallel |
-| `--precision <mode>` | `auto` | Kernel selection: `auto` (`ptx_b1` for `B < 256`, `ptx_tc` for `B ≥ 256`), `ptx_b1` (`ptx`), `ptx_tc`, `fp16`, `fp16_tc`, `fp32`, or `coop` |
-| `--no-prompt` | off | Print only generated characters (omit prompt prefix) |
-| `--stats` | off | Print model load time, kernel time, wall time, and `tok/s` to `stderr` |
-| `--bench` | off | Run single-stream, batched, and `forward()` benchmarks |
+| `-s, --seed <uint64>` | `0` | Base RNG seed |
+| `-b, --batch <int>` | `1` | Number of independent sequences to generate |
+| `--precision <mode>` | `auto` | `auto` (FP16 F16C), `fp16` (480 KB L2-fit), or `fp32` |
+| `--threads <int>` | `0` (auto) | Worker threads (`0` = auto; `B=1` caps spin-barrier to physical cores ≤ 6; `1` = single-core) |
+| `--no-prompt` | off | Print only generated characters |
+| `--stats` | off | Print load time, run time, and `tok/s` to `stderr` |
+| `--bench` | off | Run `B=1` thread-scaling, batched `n=80`/`n=500`, and `forward()` benchmarks |
 | `-h, --help` | — | Print help and exit |
 
 ---
 
-## 3. Building from Source
+## 4. Python & C/C++ CPU Library Usage
 
-### Linux
+### Python (Zero PyTorch / Zero NumPy / Zero CUDA Dependency)
 
-**Prerequisites:**
-- NVIDIA CUDA Toolkit (`nvcc`, `libcudart` — CUDA 12.x or 13.x)
-- `g++` with C++17 support
-
-**Build with `build.sh`:**
-```bash
-chmod +x build.sh
-
-# Fast build for the GPU installed on this machine (-arch=native)
-./build.sh
-
-# Build for a specific GPU architecture (e.g. sm_86 = RTX 30xx, sm_89 = RTX 40xx, sm_90 = H100)
-CUDA_ARCH=sm_89 ./build.sh
-
-# Build a portable multi-arch release fatbin (Ampere / Ada / Hopper / Blackwell + PTX JIT)
-MULTI_ARCH=1 ./build.sh
-```
-
-Outputs are written to `build/libdaughter_engine.so` and `build/daughter`.
-
-**Manual `nvcc` + `g++` commands (if not using `build.sh`):**
-```bash
-mkdir -p build
-nvcc -O3 -arch=native -std=c++17 --use_fast_math -Xcompiler -fPIC \
-  -Isrc --shared src/daughter_engine.cu -o build/libdaughter_engine.so -lcudart
-g++ -O3 -std=c++17 -Isrc src/bench_cli.cpp \
-  -Lbuild -ldaughter_engine -Wl,-rpath,'$ORIGIN' -o build/daughter
-```
-
-> **Linux distribution tip:** If shipping prebuilt Linux binaries to machines without the matching CUDA Toolkit installed, bundle `libcudart.so.<major>` alongside `daughter` and `libdaughter_engine.so` (the `$ORIGIN` rpath will pick it up automatically).
-
----
-
-### Windows
-
-**Prerequisites:**
-- **Visual Studio 2022/2026 Build Tools** (Desktop development with C++ / MSVC `cl.exe`)
-- **CUDA Toolkit** (`nvcc.exe`) — either installed system-wide (`CUDA_PATH`) or installed locally into `.venv` via `uv` / `pip`:
-  ```powershell
-  uv venv .venv
-  uv pip install --python .venv\Scripts\python.exe nvidia-cuda-nvcc nvidia-cuda-runtime nvidia-cuda-cccl nvidia-cuda-crt nvidia-nvvm
-  ```
-
-**Build with `build.ps1`:**
-```powershell
-# Fast build for RTX 30-series (default -Arch sm_86; change to sm_89 for RTX 40xx, sm_120 for RTX 50xx)
-powershell -ExecutionPolicy Bypass -File .\build.ps1
-
-# Build for a specific GPU architecture
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -Arch sm_89
-
-# Build a portable multi-arch release fatbin (Ampere / Ada / Hopper / Blackwell + PTX JIT)
-powershell -ExecutionPolicy Bypass -File .\build.ps1 -MultiArch
-```
-
-If `nvcc` or `vcvars64.bat` lives in a custom location, pass `-CudaPath` and/or `-VcvarsPath` explicitly. Outputs are written to `build\daughter_engine.dll`, `build\daughter.exe`, and the matching `build\cudart64_*.dll`.
-
----
-
-## 4. Python & C/C++ Library Usage
-
-### Python (Zero PyTorch Dependency)
-
-[daughter_cuda.py](daughter_cuda.py) wraps the shared library via `ctypes` and automatically loads `daughter_engine.dll` (Windows) or `libdaughter_engine.so` (Linux) from `build/`, the repo root, or `DAUGHTER_LIB_PATH`:
+[daughter_cpu.py](daughter_cpu.py) wraps `daughter_cpu.dll` / `libdaughter_cpu.so` via `ctypes`:
 
 ```python
-from daughter_cuda import DaughterCUDA
+from daughter_cpu import DaughterCPU
 
-eng = DaughterCUDA("daughter-eim1")
+cpu = DaughterCPU("daughter-eim1")
 
-# Single sequence (~61k tok/s wall-clock directly from Python)
-print(eng.generate("~今夜的月", n=80, temperature=0.85, seed=0, precision="auto"))
+# Single-stream (~130k tok/s across 6 cores on 5600X; pass num_threads=1 for 1 core)
+print(cpu.generate("~今夜的月", n=80, temperature=0.85, seed=42))
 
-# Batched generation (auto-switches to raw PTX Tensor Core megakernel for B >= 256)
-poems = eng.generate_batch("~今夜的月", batch_size=3840, n=80, temperature=0.85, seed=0, precision="auto")
+# Batched lockstep 6x16 AVX2 ASM (~760k tok/s on 5600X)
+poems = cpu.generate_batch("~今夜的月", batch_size=432, n=80, temperature=0.85, seed=0)
 
 # Exact next-character log-probabilities [B, T, 384] matching daughter.py
-ids = eng.encode("~今夜的月")
-logprobs, kernel_ms = eng.forward_ids([ids], precision="fp32")
+ids = cpu.encode("~今夜的月")
+logprobs, ms = cpu.forward_ids([ids], precision="fp32")
 ```
 
 ### C / C++ API
 
-Include [src/daughter_engine.h](src/daughter_engine.h) and link against `daughter_engine.lib` (Windows) or `-ldaughter_engine` (Linux):
+Include [src/daughter_cpu.h](src/daughter_cpu.h) and link against `daughter_cpu.lib` (Windows) or `-ldaughter_cpu` (Linux):
 
 ```c
-DaughterEngine* eng = daughter_create("daughter-eim1");
+DaughterCpuEngine* eng = daughter_cpu_create("daughter-eim1", /*num_threads=*/0);
 int prompt[64], out[80];
-int plen = daughter_encode(eng, "~今夜的月", prompt, 64);
-float kernel_ms = 0.0f;
-daughter_generate_batch(eng, prompt, plen, /*batch=*/1, /*n_gen=*/80,
-                        /*temp=*/0.85f, /*seed=*/42, DAUGHTER_AUTO, out, &kernel_ms);
+int plen = daughter_cpu_encode(eng, "~今夜的月", prompt, 64);
+double ms = 0.0;
+daughter_cpu_generate_batch(eng, prompt, plen, /*batch=*/1, /*n_gen=*/80,
+                            /*temp=*/0.85f, /*seed=*/42, DAUGHTER_CPU_AUTO, 0, out, &ms);
 char text[512];
-daughter_decode(eng, out, 80, text, sizeof(text));
+daughter_cpu_decode(eng, out, 80, text, sizeof(text));
 puts(text);
-daughter_destroy(eng);
+daughter_cpu_destroy(eng);
 ```
 
 ---
 
 ## 5. Verification Against `daughter.py`
 
-To verify numerical accuracy and exact `128 → 64` sliding-window greedy parity against the reference `float64` implementation in `daughter-eim1/daughter.py` (requires `torch` + `safetensors` in `.venv`):
+Verify numerical accuracy and exact `128 → 64` sliding-window greedy parity against the shipped `float64` reference (`daughter-eim1/daughter.py`):
 
 ```bash
-python verify_and_bench.py
+python verify_avx2.py
 ```
 
-Expected results:
-- `fp32` `forward()` max abs log-prob error vs `float64`: `≤ 3.5e-6`
-- `fp16` / `fp16_tc` / `ptx_tc` `forward()` max KL divergence vs `float64`: `≤ 5e-7`
-- Greedy generation: **100% character-for-character exact** across `n=80`, `n=260` (3 sliding-window resets), and prompts `> 128` characters across all kernels (`fp32`, `fp16`, `fp16_tc`, `ptx_b1`, `ptx_tc`).
+Verified results on Ryzen 5 5600X:
+- `forward(fp32, B=8, T=128)`: `max_abs = 3.56e-6`, `mean_abs = 3.95e-7`, `max_KL = 4.16e-7`, `top1 = 100.00%`
+- `forward(fp16, B=8, T=128)`: `max_abs = 1.44e-3`, `mean_abs = 2.03e-4`, `max_KL = 4.74e-7`, `top1 = 100.00%`
+- Greedy generation: **100% character-for-character exact** across `n=80`, `n=260` (3 resets), and `P=141 > 128` across single-core `1T`, multi-core spin-barrier `4T`/`6T`, and lockstep batched `B=20` in both `fp32` and `fp16`.
+- Batched sampling (`B=96, n=200`): `0` unknown tokens, `96/96` unique sequences.
 
 ---
 
-## Architecture Summary
+## 6. Optional: Building & Using the CUDA / PTX GPU Engine
 
-- **Exact algebraic absorption:** Precomputes Layer 0's `384×384` shifted/unshifted score tables and `384×128` fused $W_o W_v$ value tables in `float64` (eliminating 100% of Layer 0 attention matmuls and Layer 0 KV storage), and absorbs Layer 1 & pointer $W_k^T W_q/\sqrt{128}$ and $W_o W_v$ so only the 128-dim pre-attention latents $H_1, H_2$ are cached (**9.2× KV cache reduction**: `589 KB → 64 KB/seq`).
-- **Contiguous L2 persisting cache:** Packs FP16 weights (`2.06 MB`) + native `mma.sync.m16n8k16` pre-packed `uint4` weight tiles (`0.48 MB`) into one contiguous `2.53 MB` buffer pinned via `cudaStreamAttributeAccessPolicyWindow` on Ampere+.
-- **Raw Ampere Inline-PTX Kernels (`ptx-engine`):**
-  - `src/ptx_primitives.cuh`: Raw PTX wrappers for `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32`, `ldmatrix.sync.aligned.m8n8.x4.shared.b16`, non-volatile `ld.global.nc.v4.u32`, `__ldcs` streaming loads (`ld.global.cs.v4.u32`), `mul.rn.f16x2` / `fma.rn.f16x2`, `cvt.rn.f16x2.f32`, 1-cycle SFU `ex2.approx.ftz.f32` / `lg2.approx.ftz.f32` / `rcp.approx.ftz.f32` / `rsqrt.approx.ftz.f32`, `shfl.sync.bfly.b32`, and host-side `pack_weight_mma_16x16`.
-  - `src/ptx_tc_megakernel.cuh` (`ptx_tc`): Direct `mma.sync.m16n8k16` + `ldmatrix.x4` GEMMs with zero `wmma_out` staging buffer, compact `32,960 B` shared memory enabling **3 resident blocks/SM** (240 concurrent blocks across 80 SMs vs 160 in WMMA), register-cached pointer queries/scores (zero stack frame in `forward()`), and 4-way pipelined streaming-load Online Flash-Attention.
-  - `src/ptx_b1_megakernel.cuh` (`ptx_b1`): 1024-thread bank-conflict-free padded smem (`H1[128][136]`, `H2[128][136]`, `partial[2][16][132]`), all-1024-thread warp-pair `shfl_xor(16)` reductions, compile-time `WITH_TC_RESET` specialization (`0 B` stack/spills on short sequences), and a single-pass 32-warp Tensor-Core `mma.sync.m16n8k16` `128 → 64` window reset (~5× faster reset: `230k` vs `1.12M` cycles).
-- **CUDA C++ Reference Kernels (retained for head-to-head benchmarking & fallback):**
-  - `src/fp16_1024_kernel.cuh` (`fp16`), `src/tc_megakernel.cuh` (`fp16_tc`), `src/daughter_engine.cu` (`fp32` + pure-C++ `safetensors`/`config.json` loader + C API), `src/coop_b1_kernel.cuh` (`coop`).
+The full `ptx-engine` CUDA/PTX backend remains available alongside the CPU engine:
+
+- **Windows:** `powershell -ExecutionPolicy Bypass -File .\build.ps1` (or `-MultiArch`) → `build\daughter.exe`
+- **Linux:** `./build.sh` (or `MULTI_ARCH=1 ./build.sh`) → `build/daughter`
+- **Python wrapper:** [daughter_cuda.py](daughter_cuda.py) (`DaughterCUDA`)
+- **GPU verification:** `python verify_and_bench.py`
+
+---
+
+## Architecture Summary (CPU AVX2 + Raw x86-64 ASM)
+
+- **Exact algebraic absorption (in `float64` at load time):** Precomputes Layer 0's `384×384` shifted/unshifted score tables and `384×128` fused $W_o W_v$ value tables (eliminating 100% of Layer 0 attention matmuls & KV cache), and absorbs Layer 1 & pointer $W_k^T W_q/\sqrt{128}$ and $W_o W_v$ so only the 128-dim pre-attention latents $H_1, H_2$ are cached (`64 KB/seq` in FP16).
+- **L2-fit prescaled FP16 weights + exact FP32 lookup tables:** Power-of-2 prescaling (`×256` for `L1_M`, `×64` for `L1_Wvo` & `PTR_M`) eliminates FP16 subnormals with zero rounding loss and packs all 9 active matmul matrices into **480 KB** (fitting 100% inside a single Zen 3 core's `512 KB` L2 cache), while keeping `S0/S1`, `bias`, and `pos` in exact FP32 for zero scalar F16C overhead.
+- **Zero-spill hand-written x86-64 AVX2+FMA3+F16C assembly (`src/avx2_gemm_win64.asm` / `src/avx2_gemm_sysv.S`):** Eliminates compiler YMM register spills in the `6×16` (`K=128`) GEMM micro-kernel by statically pinning `ymm4..ymm15` (12 accumulators), `ymm0..ymm1` (W panel loads / `vcvtph2ps`), and `ymm2..ymm3` (ping-pong `vbroadcastss` A broadcasts) — hitting **116 GF/s per core** (+50–65% over compiler-generated intrinsics) with outer N-panel L1D blocking (`4 KB` FP16 / `8 KB` FP32 per panel) and fused scale/bias/ReLU/residual epilogues.
+- **Three specialized execution paths (`src/daughter_cpu.cpp` & `src/avx2_kernels.hpp`):**
+  1. **Single-stream `B=1` multi-core spin-barrier (`generate_single_seq_mt`):** Persistent pool workers synchronize via a cache-line-padded sense-reversing atomic spin-barrier, splitting all 7 GEMVs on 64-byte cache-line boundaries (0 false sharing), running Layer 0 & Layer 1 heads 0/1 in parallel, and parallelizing `128 → 64` window resets across all physical cores (`129.7k tok/s` for `n=80`, `92.0k tok/s` sustained for `n=500`). Passing `--threads 1` uses the zero-spin 1-core path (`72k–83k tok/s`).
+  2. **Lockstep `M=12` batched generation (`generate_lockstep_chunk`):** Precomputes the shared prompt once, then advances chunks of `M=12` sequences in lockstep per worker thread through the zero-spill `6×16` ASM GEMM (`760k tok/s` across 12 threads on Ryzen 5 5600X).
+  3. **Batched `forward()` & prefill (`prefill_batched_cpu`):** Pre-gathers contiguous `V0`/`V1` sequences, executes all matmuls through the zero-spill `6×16` ASM GEMM, and computes exact log-probabilities with zero `avx2_log_ps` calls via log-merged pointer copy (`5,076 seq/s` = `649.7k pos/s`).
+- **Log-merged pointer-copy softmax (`avx2_output_softmax_sample`):** Folds sparse pointer copy probabilities into log-space only for the `≤ t+1` copied context tokens, eliminating `48 × avx2_exp_ps + 48 × avx2_log_ps` per generated token (and all `48 × avx2_log_ps` per `forward()` position) while improving `fp32` `forward()` accuracy (`3.56e-6`).
